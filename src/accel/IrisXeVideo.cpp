@@ -508,6 +508,7 @@ static void xeCountsText(char *b, UInt32 len) {
 // stream fails (ok flag 0) - the app then decodes in software. 3 GPU timeouts in one boot: decoding switches off.
 static int sStage;                       // 0..3
 static bool sDecodeOff;                  // after 3 timeouts
+static UInt32 sVRowFixed;                // v0.69.8
 static UInt32 sVHangs, sVRun, sVFail, sVNoRun, sVBadPatch, sVUnknownTok, sVFences, sVOtherCtx, sVAttrFix;
 static UInt64 sVGpuUs;
 static IOLock *sVJobLock;
@@ -522,9 +523,9 @@ static void videoPublish() {
     char t[2000];
     snprintf(t, sizeof(t), "stage %d%s | jobs run %u (GPU %llu us average), failed %u, timeouts %u | not run: %u (unresolved "
              "patch addresses %u, unknown codec tokens %u) | fences passed %u | streams of other contexts %u | "
-             "compression bits cleared %u | tiled shadows %u, frames de-tiled %u (last %u us) | self-test: %s",
+             "compression bits cleared %u | tiled shadows %u, frames de-tiled %u (last %u us) | row stores moved to memory %u | self-test: %s",
              sStage, sDecodeOff ? " (OFF after 3 GPU timeouts)" : "", sVRun, sVRun ? sVGpuUs / sVRun : 0ULL, sVFail, sVHangs,
-             sVNoRun, sVBadPatch, sVUnknownTok, sVFences, sVOtherCtx, sVAttrFix, sShadowed, sDetiled, sDetileUs, sVSelf);
+             sVNoRun, sVBadPatch, sVUnknownTok, sVFences, sVOtherCtx, sVAttrFix, sShadowed, sDetiled, sDetileUs, sVRowFixed, sVSelf);
     sVideoAccel->setProperty("IrisXe-VideoDecode", t);
 }
 int IrisXeVideoStage() { return sStage; }
@@ -556,6 +557,46 @@ static bool videoBatchReady() {
     sVBatch = m;
     return sVJobLock != nullptr;
 }
+// v0.69.8: ROW-STORE SCRATCH BUFFERS. Apple's Gen11 commands put the four AVC row stores (BSD/MPC and MPR in
+// MFX_BSP_BUF_BASE_ADDR_STATE, intra and deblocking in MFX_PIPE_BUF_ADDR_STATE) into the decoder's INTERNAL storage:
+// memory-attribute bit 12 ("row store scratch buffer cache select") set, the "address" an offset into that storage
+// (0x0 / 0x2000 / 0x4000 / 0x6000). Gen12's internal storage is laid out differently, so these offsets point at the
+// wrong places: the irisxe-vtdecode --compare pictures (v0.69.7) had the first row of macroblocks right and everything
+// below it smeared - each row is predicted from the row store of the row above. Now each of the four gets a real
+// 256 KB buffer of ours in the process's GPU space (right after the batch buffer, 0x1F900000) and bit 12 is cleared.
+static IOBufferMemoryDescriptor *sVRow;
+static UInt64 sVRowPA[256];
+static const UInt64 kVRowVA = kVBatchVA + 0x100000;
+static const UInt32 kVRowPages = 256;                  // 4 x 256 KB (4096 pixels wide = 256 macroblocks x 1 KB)
+static bool videoRowReady() {
+    if (sVRow) return true;
+    IOBufferMemoryDescriptor *m = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut, kVRowPages * 4096, 4096);
+    if (!m || m->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(m); return false; }
+    for (UInt32 i = 0; i < kVRowPages; i++) {
+        IOByteCount seg = 0;
+        addr64_t p = m->getPhysicalSegment((IOByteCount)i * 4096, &seg, kIOMemoryMapperNone);
+        if (!p) { m->complete(); m->release(); return false; }
+        sVRowPA[i] = p & ~0xFFFULL;
+    }
+    bzero(m->getBytesNoCopy(), kVRowPages * 4096);
+    sVRow = m;
+    return true;
+}
+// address (2 dwords) + attribute at b[at]: if the attribute selects internal storage, our buffer `k` instead
+static void rowFix(UInt32 *b, UInt32 at, UInt32 k) {
+    if (!(b[at + 2] & (1u << 12))) return;
+    UInt64 va = kVRowVA + (UInt64)k * 0x40000;
+    b[at] = (UInt32)va; b[at + 1] = (UInt32)(va >> 32);
+    b[at + 2] &= ~(1u << 12);
+    sVRowFixed++;
+}
+static void rowFixJob(UInt32 *b, UInt32 n) {
+    for (UInt32 i = 0; i + 19 < n; i++) {
+        if (b[i] == 0x70020042u) { rowFix(b, i + 13, 2); rowFix(b, i + 16, 3); }      // intra, deblocking row store
+        else if (b[i] == 0x70040008u) { rowFix(b, i + 1, 0); rowFix(b, i + 4, 1); }   // BSD/MPC, MPR row store
+    }
+}
+
 // the CodecHAL patch list, applied to the command buffer itself. Returns the number of entries it could not apply.
 // Memory-attribute dwords right after a patched address (small values, no address bits) lose the Gen12 compression
 // bits 9 / 10 (Apple's Gen11 values never mean compression on Gen12 surfaces we map).
@@ -792,8 +833,12 @@ void IrisXeVideoContext::videoRunStream(IOAccelCommandStreamInfo &i) {
             b[cmdDw] = 0x05000000u;                          // MI_BATCH_BUFFER_END
             b[cmdDw + 1] = 0;
             __asm__ volatile("mfence" ::: "memory");
+            bool rows = videoRowReady();
+            if (rows) rowFixJob(b, cmdDw);                   // v0.69.8: real row-store buffers
+            __asm__ volatile("mfence" ::: "memory");
             UInt32 pages = (cmdDw * 4 + 8 + 4095) / 4096;
-            bool mapped = sVideoAccel->coreMapPages((UInt32)space, kVBatchVA, sVBatchPA, pages);
+            bool mapped = sVideoAccel->coreMapPages((UInt32)space, kVBatchVA, sVBatchPA, pages) &&
+                          (!rows || sVideoAccel->coreMapPages((UInt32)space, kVRowVA, sVRowPA, kVRowPages));
             UInt32 us = 0;
             int r = mapped ? sVideoAccel->coreVideoRun((UInt32)space, kVBatchVA, 250, &us)   /* v0.69.3: 250 ms (was 2 s: the desktop waited) */ : -20;
             if (r == 0) surfDetileJob(b, cmdDw);             // v0.69.5: the decoded frame -> the IOSurface (under the lock: b)
