@@ -207,12 +207,31 @@ extern "C" uint64_t _ZNK9IOSurface14getPlaneOffsetEj(const IOSurface *, unsigned
 int irisxeTaskSpace(IrisXeAccelerator *ax, IOAccelTask *task);
 #define XE_SURF_BASE  0x10000000ULL
 #define XE_SURF_SLOT  0x00800000ULL
-struct XeSurf { IOAccelResource2 *owner; IOSurface *surf; void *task; int space; UInt64 va; UInt32 pages; IOMemoryDescriptor *md; };
+// v0.69.5: Apple's VA driver asks the decoder for Y-major TILED pictures (MFX_SURFACE_STATE tiled + tile walk; on
+// a real Intel Mac Apple's driver keeps a tiled GPU copy of the IOSurface - kIntelTileMode / kIntelVidMemRowBytes,
+// IGAccelResource::calculateIOSurfaceDeviceCacheVRAMBytes, round 50 - and converts it for the CPU side). v0.69.4 let
+// the decoder write tiles straight into the linear IOSurface: green stripes. Now every 2-plane 8-bit 4:2:0 surface
+// ('420v' / '420f') gets a TILED SHADOW: pitch = Y width rounded up to 128 bytes, each plane's rows rounded up to 32,
+// the UV plane right after the Y plane. The decoder only ever sees the shadow (mapped in the surface's slot); after
+// each decode job the frame it wrote (MFX_PIPE_BUF_ADDR_STATE pre / post deblocking output) is de-tiled by the CPU
+// into the IOSurface (about 1 ms for 1080p). Other surfaces are mapped linear as before.
+// v0.69.5 also: the pitch is the plane's bytes per row (v0.69.4 used getBytesPerRow, meaningless for 2 planes: 964).
+extern "C" uint64_t _ZNK9IOSurface19getPlaneBytesPerRowEj(const IOSurface *, unsigned int);
+extern "C" uint32_t _ZNK9IOSurface13getPlaneCountEv(const IOSurface *);
+struct XeSurf {
+    IOAccelResource2 *owner; IOSurface *surf; void *task; int space; UInt64 va; UInt32 pages; IOMemoryDescriptor *md;
+    IOBufferMemoryDescriptor *sh; IOMemoryMap *map;     // v0.69.5: tiled shadow, kernel mapping of the IOSurface
+    UInt32 P, rows[2], off[2], w, h[2], so[2], bpr[2];   //   shadow pitch / plane rows / plane offsets; surface geometry
+    UInt32 detiles;
+};
 static XeSurf sSurf[XE_SURF_N];
 static UInt32 sSurfStat[4];               // mapped, reused, failed, unmapped
+static UInt32 sShadowed, sDetiled, sDetileUs;
 static void surfUnmap(XeSurf &e) {
     if (!e.surf) return;
     if (sVideoAccel && e.space >= 0 && e.pages) sVideoAccel->coreUnmapPages((UInt32)e.space, e.va, e.pages);
+    if (e.map) e.map->release();
+    if (e.sh) { e.sh->complete(); e.sh->release(); }
     if (e.md) { e.md->complete(); e.md->release(); }
     e = XeSurf{};
     sSurfStat[3]++;
@@ -220,7 +239,92 @@ static void surfUnmap(XeSurf &e) {
 static void surfForget(IOAccelResource2 *r) {
     for (int i = 0; r && i < XE_SURF_N; i++) if (sSurf[i].owner == r) surfUnmap(sSurf[i]);
 }
-// GPU address of resource r (an IOSurface plane) in process `task`; *pitch = the surface's bytes per row
+static bool mapPages(int space, UInt64 va, IOMemoryDescriptor *md, UInt32 pages) {
+    UInt64 pa[64];
+    for (UInt32 done = 0; done < pages; ) {
+        UInt32 n = 0;
+        while (n < 64 && done + n < pages) {
+            IOByteCount seg = 0;
+            addr64_t p = md->getPhysicalSegment((IOByteCount)(done + n) * 4096, &seg, kIOMemoryMapperNone);
+            if (!p) break;
+            pa[n++] = p & ~0xFFFULL;
+        }
+        if (!n || !sVideoAccel->coreMapPages((UInt32)space, va + (UInt64)done * 4096, pa, n)) return false;
+        done += n;
+    }
+    return true;
+}
+// the tiled shadow for a 2-plane 4:2:0 surface (false: map it linear)
+static bool surfShadow(XeSurf &e, IOSurface *sf) {
+    UInt32 fmt = sf->getPixelFormat();
+    if ((fmt != 0x34323076u && fmt != 0x34323066u) || _ZNK9IOSurface13getPlaneCountEv(sf) != 2) return false;
+    UInt32 w = (UInt32)sf->getWidth(), h = (UInt32)sf->getHeight();
+    if (!w || !h || w > 4096 || h > 4096) return false;
+    e.w = w; e.h[0] = h; e.h[1] = (h + 1) / 2;
+    for (UInt32 p = 0; p < 2; p++) {
+        e.so[p]  = (UInt32)_ZNK9IOSurface14getPlaneOffsetEj(sf, p);
+        e.bpr[p] = (UInt32)_ZNK9IOSurface19getPlaneBytesPerRowEj(sf, p);
+        if (e.bpr[p] < w) return false;
+    }
+    e.P = (w + 127) & ~127u;
+    e.rows[0] = (e.h[0] + 31) & ~31u; e.rows[1] = (e.h[1] + 31) & ~31u;
+    e.off[0] = 0; e.off[1] = e.P * e.rows[0];
+    UInt64 size = (UInt64)e.P * (e.rows[0] + e.rows[1]);
+    if (size > XE_SURF_SLOT) return false;
+    IOMemoryMap *m = e.md->map();
+    if (!m) return false;
+    IOBufferMemoryDescriptor *sh = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut, size, 4096);
+    if (!sh || sh->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(sh); m->release(); return false; }
+    bzero(sh->getBytesNoCopy(), size);
+    e.sh = sh; e.map = m;
+    e.pages = (UInt32)(size / 4096);
+    return true;
+}
+// Y-major tiles (128 bytes x 32 rows, 16-byte columns of 32 rows each) -> the linear IOSurface
+static void surfDetile(XeSurf &e) {
+    if (!e.sh || !e.map) return;
+    uint64_t t0; clock_get_uptime(&t0);
+    const UInt8 *sh = (const UInt8 *)e.sh->getBytesNoCopy();
+    UInt8 *dst = (UInt8 *)e.map->getVirtualAddress();
+    UInt64 dlen = e.map->getLength();
+    const UInt32 tilesPerRow = e.P >> 7;
+    for (UInt32 p = 0; p < 2; p++) {
+        const UInt8 *src = sh + e.off[p];
+        for (UInt32 y = 0; y < e.h[p]; y++) {
+            UInt64 d = (UInt64)e.so[p] + (UInt64)y * e.bpr[p];
+            if (d + e.w > dlen) break;
+            UInt8 *row = dst + d;
+            const UInt8 *trow = src + (UInt64)(y >> 5) * tilesPerRow * 4096 + (y & 31) * 16;
+            for (UInt32 x = 0; x < e.w; x += 16) {
+                const UInt8 *s16 = trow + (UInt64)(x >> 7) * 4096 + ((x & 127) >> 4) * 512;
+                UInt32 n = e.w - x < 16 ? e.w - x : 16;
+                memcpy(row + x, s16, n);
+            }
+        }
+    }
+    uint64_t t1; clock_get_uptime(&t1);
+    UInt64 ns; absolutetime_to_nanoseconds(t1 - t0, &ns);
+    sDetileUs = (UInt32)(ns / 1000);
+    sDetiled++; e.detiles++;
+}
+// after a decode job: de-tile the picture(s) the job wrote
+static void surfDetileJob(const UInt32 *b, UInt32 n) {
+    for (UInt32 i = 0; i + 6 < n; i++) {
+        if (b[i] != 0x70020042u) continue;                     // MFX_PIPE_BUF_ADDR_STATE (Gen11 / Gen12: 68 dwords)
+        UInt64 out[2] = { b[i + 1] | ((UInt64)b[i + 2] << 32), b[i + 4] | ((UInt64)b[i + 5] << 32) };
+        int done = -1;
+        for (int k = 0; k < 2; k++) {
+            UInt64 a = out[k] & ~0xFFFULL;
+            if (a < XE_SURF_BASE || a >= XE_SURF_BASE + (UInt64)XE_SURF_N * XE_SURF_SLOT) continue;
+            int slot = (int)((a - XE_SURF_BASE) / XE_SURF_SLOT);
+            if (slot == done || !sSurf[slot].surf) continue;
+            surfDetile(sSurf[slot]);
+            done = slot;
+        }
+        return;
+    }
+}
+// GPU address of resource r (an IOSurface plane) in process `task`; *pitch = that plane's bytes per row
 static UInt64 surfVA(IOAccelResource2 *r, void *task, UInt32 *pitch) {
     if (pitch) *pitch = 0;
     const UInt8 *me = (const UInt8 *)r;
@@ -233,20 +337,28 @@ static UInt64 surfVA(IOAccelResource2 *r, void *task, UInt32 *pitch) {
     // v0.69.0 used view +0xe0 as the IOSurface, v0.69.1 (view +0xe0) +0x10: both kernel panics.
     auto kptr = [](const void *p) { return (UInt64)p >= 0xffffff8000000000ULL; };   // a kernel address at all
     const UInt8 *stor = nullptr;
-    UInt32 poff = 0;
+    UInt32 poff = 0, plane = 0;
     if (me[0x0e] & 0x20) stor = me;                                  // the storage resource itself
     else {
         const UInt8 *v = *(const UInt8 * const *)(me + 0xe0);
-        if (kptr(v) && (v[0x0e] & 0x20)) { stor = v; poff = *(const UInt32 *)(me + 0xfc); }
+        if (kptr(v) && (v[0x0e] & 0x20)) { stor = v; poff = *(const UInt32 *)(me + 0xfc); plane = *(const UInt32 *)(me + 0xf8); }
     }
     if (!stor) { sSurfStat[2]++; return 0; }
     const UInt8 *dc = *(const UInt8 * const *)(stor + 0xe0);
     IOSurface *sf = kptr(dc) ? *(IOSurface * const *)(dc + 0x10) : nullptr;
     if (!kptr(sf)) { sSurfStat[2]++; return 0; }
-    if (pitch) *pitch = (UInt32)sf->getBytesPerRow();
+    auto answer = [&](XeSurf &e) -> UInt64 {
+        if (e.sh) {                                                  // tiled shadow
+            UInt32 pl = plane > 1 ? 1 : plane;
+            if (pitch) *pitch = e.P;
+            return e.va + e.off[pl];
+        }
+        if (pitch) *pitch = (UInt32)_ZNK9IOSurface19getPlaneBytesPerRowEj(sf, plane);
+        return e.va + poff;
+    };
     int freeSlot = -1;
     for (int i = 0; i < XE_SURF_N; i++) {
-        if (sSurf[i].surf == sf && sSurf[i].task == task) { sSurfStat[1]++; return sSurf[i].va + poff; }
+        if (sSurf[i].surf == sf && sSurf[i].task == task) { sSurfStat[1]++; return answer(sSurf[i]); }
         if (!sSurf[i].surf && freeSlot < 0) freeSlot = i;
     }
     if (freeSlot < 0) { sSurfStat[2]++; return 0; }
@@ -256,23 +368,15 @@ static UInt64 surfVA(IOAccelResource2 *r, void *task, UInt32 *pitch) {
     if (space < 0 || !md || !len || len > XE_SURF_SLOT || md->prepare() != kIOReturnSuccess) { sSurfStat[2]++; return 0; }
     md->retain();
     XeSurf &e = sSurf[freeSlot];
-    e = XeSurf{ r, sf, task, space, XE_SURF_BASE + (UInt64)freeSlot * XE_SURF_SLOT, (UInt32)((len + 4095) / 4096), md };
-    UInt64 pa[64];
-    for (UInt32 done = 0; done < e.pages; ) {
-        UInt32 n = 0;
-        while (n < 64 && done + n < e.pages) {
-            IOByteCount seg = 0;
-            addr64_t p = md->getPhysicalSegment((IOByteCount)(done + n) * 4096, &seg, kIOMemoryMapperNone);
-            if (!p) break;
-            pa[n++] = p & ~0xFFFULL;
-        }
-        if (!n || !sVideoAccel->coreMapPages((UInt32)space, e.va + (UInt64)done * 4096, pa, n)) {
-            e.pages = done; surfUnmap(e); sSurfStat[2]++; return 0;
-        }
-        done += n;
-    }
+    e = XeSurf{};
+    e.owner = r; e.surf = sf; e.task = task; e.space = space; e.md = md;
+    e.va = XE_SURF_BASE + (UInt64)freeSlot * XE_SURF_SLOT;
+    bool tiled = surfShadow(e, sf);
+    if (!tiled) e.pages = (UInt32)((len + 4095) / 4096);
+    if (!mapPages(space, e.va, tiled ? (IOMemoryDescriptor *)e.sh : md, e.pages)) { surfUnmap(e); sSurfStat[2]++; return 0; }
+    if (tiled) sShadowed++;
     sSurfStat[0]++;
-    return e.va + poff;
+    return answer(e);
 }
 
 // v0.68.15: dry run of Apple's CodecHAL patch token (IGAccelVideoContext::patch_codechal_command_buffer, round 47):
@@ -418,9 +522,9 @@ static void videoPublish() {
     char t[2000];
     snprintf(t, sizeof(t), "stage %d%s | jobs run %u (GPU %llu us average), failed %u, timeouts %u | not run: %u (unresolved "
              "patch addresses %u, unknown codec tokens %u) | fences passed %u | streams of other contexts %u | "
-             "compression bits cleared %u | self-test: %s",
+             "compression bits cleared %u | tiled shadows %u, frames de-tiled %u (last %u us) | self-test: %s",
              sStage, sDecodeOff ? " (OFF after 3 GPU timeouts)" : "", sVRun, sVRun ? sVGpuUs / sVRun : 0ULL, sVFail, sVHangs,
-             sVNoRun, sVBadPatch, sVUnknownTok, sVFences, sVOtherCtx, sVAttrFix, sVSelf);
+             sVNoRun, sVBadPatch, sVUnknownTok, sVFences, sVOtherCtx, sVAttrFix, sShadowed, sDetiled, sDetileUs, sVSelf);
     sVideoAccel->setProperty("IrisXe-VideoDecode", t);
 }
 int IrisXeVideoStage() { return sStage; }
@@ -692,6 +796,7 @@ void IrisXeVideoContext::videoRunStream(IOAccelCommandStreamInfo &i) {
             bool mapped = sVideoAccel->coreMapPages((UInt32)space, kVBatchVA, sVBatchPA, pages);
             UInt32 us = 0;
             int r = mapped ? sVideoAccel->coreVideoRun((UInt32)space, kVBatchVA, 250, &us)   /* v0.69.3: 250 ms (was 2 s: the desktop waited) */ : -20;
+            if (r == 0) surfDetileJob(b, cmdDw);             // v0.69.5: the decoded frame -> the IOSurface (under the lock: b)
             IOLockUnlock(sVJobLock);
             if (r == 0) { sVRun++; sVGpuUs += us; }
             else {
