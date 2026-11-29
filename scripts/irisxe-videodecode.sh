@@ -1,5 +1,5 @@
 #!/bin/bash
-# IrisXe v0.69.6 hardware video decoding test (H.264 on Tiger Lake's video engine VCS0).
+# IrisXe v0.69.7 hardware video decoding test (H.264 on Tiger Lake's video engine VCS0).
 # Apple's Ice Lake video driver is allowed to use our decoder for ONE boot (the switch erases itself at the start of
 # that boot, so the boot after it is normal again). On that boot this script goes through the stages live - no more
 # restarts:
@@ -16,8 +16,28 @@ if [ "$1" = prepare ]; then
     nvram irisxe-videotest=1 && echo "== the video test is on for the next boot. Restart now, log in, wait 2 minutes, then run: sudo bash irisxe-videodecode.sh"
     exit 0
 fi
+# v0.69.7: sudo bash irisxe-videodecode.sh compare [movie.mp4]   (on the video test boot, after the normal run)
+#   decodes the same frames with the software and the hardware decoder and compares them picture by picture:
+#   640x480 Main, 1920x1080 Main, 1920x1080 High + B-frames, and the first 60 frames of the movie if you name one.
+if [ "$1" = compare ]; then
+    case "$(ioreg -l -w0 | grep -o '"IrisXe-Video" = "[^"]*"' | head -1)" in *"video test boot"*) ;; *)
+        echo "Not the video test boot: run 'sudo bash irisxe-videodecode.sh prepare', restart, run it again."; exit 1 ;; esac
+    U=$(stat -f %Su /dev/console)
+    OUT="irisxe-videocompare-$(date +%H%M%S)"
+    mkdir -p "$OUT"; chown "$U" "$OUT"
+    chmod +x ./irisxe-vtdecode; xattr -c ./irisxe-vtdecode 2>/dev/null
+    sysctl debug.irisxe_video=3
+    MOVIE="$2"
+    if [ -n "$MOVIE" ] && [ ! -f "$MOVIE" ]; then echo "No such movie file: $MOVIE (drag the file into Terminal to get its path)"; MOVIE=""; fi
+    echo "Comparing - this takes about a minute..."
+    sudo -u "$U" ./irisxe-vtdecode --compare "$MOVIE" "$OUT" 2>&1 | tee "$OUT/compare.txt"
+    ioreg -l -w0 | grep -oE '"IrisXe-(VideoDecode|VideoEngine)" = "[^"]*"' >> "$OUT/compare.txt"
+    chown -R "$U" "$OUT"; zip -qr "$OUT.zip" "$OUT" && chown "$U" "$OUT.zip"
+    echo; echo "== done: send $OUT.zip (in $(pwd))"
+    exit 0
+fi
 if ! sysctl -n debug.irisxe_video > /dev/null 2>&1; then
-    echo "IrisXeAccel is older than v0.69.6: run bash install-all.sh from this release, allow it in Privacy & Security, restart, run this again."
+    echo "IrisXeAccel is older than v0.69.7: run bash install-all.sh from this release, allow it in Privacy & Security, restart, run this again."
     exit 1
 fi
 U=$(stat -f %Su /dev/console)

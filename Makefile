@@ -3,7 +3,7 @@
 #   IrisXeFB.kext   - display (IOGraphicsFamily)           -> installed in /Library/Extensions
 #   IrisXeAccel.kext - Metal accelerator (IOAcceleratorFamily2), milestone 1 -> /Library/Extensions
 #   IrisXeAGDC.kext  - AppleGraphicsDeviceControl for WindowServer (v0.52.0), idle until sysctl -> /Library/Extensions
-VERSION ?= 0.69.6
+VERSION ?= 0.69.7
 SDK     ?= $(shell xcrun --sdk macosx --show-sdk-path)
 KERNHDR := $(SDK)/System/Library/Frameworks/Kernel.framework/Headers
 CLANGINC := $(shell xcrun clang -print-resource-dir)/include
@@ -159,7 +159,7 @@ $(AGDCTEST): tools/agdctest/irisxe-agdctest.c | $(BUILD)
 
 # v0.68.0: hardware video decoding test (makes an H.264 clip with the software encoder, decodes it in hardware)
 $(VTDECODE): tools/vtdecode/irisxe-vtdecode.m | $(BUILD)
-	xcrun clang -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -O2 -Wall -framework Foundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo $< -o $@
+	xcrun clang -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -O2 -Wall -framework Foundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework AVFoundation -framework ImageIO -framework CoreGraphics $< -o $@
 	codesign -f -s - $@
 
 clean:
