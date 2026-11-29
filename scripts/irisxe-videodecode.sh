@@ -1,5 +1,5 @@
 #!/bin/bash
-# IrisXe v0.69.9 hardware video decoding test (H.264 on Tiger Lake's video engine VCS0).
+# IrisXe v0.70.0 hardware video decoding test (H.264 on Tiger Lake's video engine VCS0).
 # Apple's Ice Lake video driver is allowed to use our decoder for ONE boot (the switch erases itself at the start of
 # that boot, so the boot after it is normal again). On that boot this script goes through the stages live - no more
 # restarts:
@@ -8,20 +8,20 @@
 #   stage C  sudo sysctl debug.irisxe_video=3   real decoding, no recording (speed)
 # Any GPU timeout resets the video engine only (the desktop keeps running); after 3 timeouts decoding switches itself
 # off for the rest of the boot and apps decode in software again.
-#   sudo bash irisxe-videodecode.sh prepare   switch the test on for the next boot (then restart)
+#   (v0.70.0: decoding is on at every boot; "prepare" is no longer needed)
 #   sudo bash irisxe-videodecode.sh           after that restart: run the stages, collect everything in a zip
 cd "$(dirname "$0")" || exit 1
 if [ "$(id -u)" != 0 ]; then echo "Run with sudo: sudo bash irisxe-videodecode.sh $1"; exit 1; fi
 if [ "$1" = prepare ]; then
-    nvram irisxe-videotest=1 && echo "== the video test is on for the next boot. Restart now, log in, wait 2 minutes, then run: sudo bash irisxe-videodecode.sh"
+    echo "v0.70.0: hardware video decoding is on at every boot - no 'prepare' needed. Just run: sudo bash irisxe-videodecode.sh"
     exit 0
 fi
-# v0.69.9: sudo bash irisxe-videodecode.sh compare [movie.mp4]   (on the video test boot, after the normal run)
+# v0.70.0: sudo bash irisxe-videodecode.sh compare [movie.mp4]   (after the normal run)
 #   decodes the same frames with the software and the hardware decoder and compares them picture by picture:
 #   640x480 Main, 1920x1080 Main, 1920x1080 High + B-frames, and the first 60 frames of the movie if you name one.
 if [ "$1" = compare ]; then
-    case "$(ioreg -l -w0 | grep -o '"IrisXe-Video" = "[^"]*"' | head -1)" in *"video test boot"*) ;; *)
-        echo "Not the video test boot: run 'sudo bash irisxe-videodecode.sh prepare', restart, run it again."; exit 1 ;; esac
+    case "$(ioreg -l -w0 | grep -o '"IrisXe-Video" = "[^"]*"' | head -1)" in *"VideoToolbox uses our decoder"*) ;; *)
+        echo "Hardware video decoding is off on this boot (boot-arg -irisxenovideo?) - nothing to compare."; exit 1 ;; esac
     U=$(stat -f %Su /dev/console)
     OUT="irisxe-videocompare-$(date +%H%M%S)"
     mkdir -p "$OUT"; chown "$U" "$OUT"
@@ -37,7 +37,7 @@ if [ "$1" = compare ]; then
     exit 0
 fi
 if ! sysctl -n debug.irisxe_video > /dev/null 2>&1; then
-    echo "IrisXeAccel is older than v0.69.9: run bash install-all.sh from this release, allow it in Privacy & Security, restart, run this again."
+    echo "IrisXeAccel is older than v0.70.0: run bash install-all.sh from this release, allow it in Privacy & Security, restart, run this again."
     exit 1
 fi
 U=$(stat -f %Su /dev/console)
@@ -59,7 +59,7 @@ case "$SELF" in
     *"100/100 ok"*"job after the reset: ok"*) A_OK=1 ;;
     *) A_OK=0 ;;
 esac
-case "$ST" in *"video test boot"*) TESTBOOT=1 ;; *) TESTBOOT=0 ;; esac
+case "$ST" in *"VideoToolbox uses our decoder"*) TESTBOOT=1 ;; *) TESTBOOT=0 ;; esac
 if [ "$A_OK" = 1 ] && [ "$TESTBOOT" = 1 ]; then
     {
         echo "== stage B: decoding on the video engine, first jobs recorded (10 s clip)"
@@ -74,12 +74,11 @@ if [ "$A_OK" = 1 ] && [ "$TESTBOOT" = 1 ]; then
         props
     } 2>&1 | tee "$OUT/stages-bc.txt"
     echo
-    echo "Stage C stays on for this boot: play an H.264 video in QuickTime Player or Safari now if you like."
-    echo "(To stop it: sudo sysctl debug.irisxe_video=0 - or just restart.)"
+    echo "Hardware decoding stays on (stage 3, the default): QuickTime, Safari and other apps use it."
 elif [ "$A_OK" != 1 ]; then
     echo "== stage A did not pass: stages B and C are skipped (nothing ran on the video engine for real)." | tee -a "$OUT/stage-a.txt"
 else
-    echo "== stage A passed. This is not the video test boot: for stages B and C run 'sudo bash irisxe-videodecode.sh prepare', restart, run this again." | tee -a "$OUT/stage-a.txt"
+    echo "== stage A passed. Hardware video decoding is off on this boot (boot-arg -irisxenovideo): stages B and C skipped." | tee -a "$OUT/stage-a.txt"
 fi
 props > "$OUT/accel-properties.txt"
 ioreg -l -w0 | grep -oE '"IrisXe-VideoRec[0-9]+" = "[^"]*"' | sed -E 's/^"IrisXe-VideoRec([0-9]+)"/\1 &/' | sort -n | cut -d' ' -f2- > "$OUT/record.txt"

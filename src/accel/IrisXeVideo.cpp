@@ -16,6 +16,7 @@ extern "C" IOExternalMethod *_ZN15IOAccelContext226getTargetAndMethodForIndexEPP
 // ---------------------------------------------------------------- test switch (one boot)
 static bool sVideoTest;
 static void videoPublish();             // v0.69.0 (below)
+static int sStage;                      // debug.irisxe_video 0..3 (v0.70.0: 3 from the start)
 static IrisXeAccelerator *sVideoAccel;
 bool IrisXeVideoTestOn() { return sVideoTest; }
 // v0.68.5: populateAccelConfig runs inside the family's start, before IrisXeVideoTestStart reads (and erases) the
@@ -23,12 +24,10 @@ bool IrisXeVideoTestOn() { return sVideoTest; }
 // driver reads (IOAccelResourceGetClientSharedPrivate) - NULL without it (VTDecoderXPCService crash, v0.68.4).
 static UInt32 sROPriv;
 UInt32 IrisXeROPrivateSize() { return sROPriv; }
-bool IrisXeVideoTestPending() {
-    bool on = PE_parse_boot_argn("-irisxevideotest", nullptr, 0);
-    IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane);
-    if (opt) { if (opt->getProperty("irisxe-videotest")) on = true; opt->release(); }
-    return on;
-}
+// v0.70.0: hardware video decoding is ON on every boot (it was a one-boot test: nvram irisxe-videotest). Boot-arg
+// -irisxenovideo: off - no decoder announced, VideoToolbox decodes in software as before v0.68.
+static bool videoOff() { return PE_parse_boot_argn("-irisxenovideo", nullptr, 0); }
+bool IrisXeVideoTestPending() { return !videoOff(); }
 void IrisXeVideoSetROPrivate(UInt32 n) { sROPriv = n; }
 
 void IrisXeVideoTestStart(IrisXeAccelerator *accel) {
@@ -42,20 +41,21 @@ void IrisXeVideoTestStart(IrisXeAccelerator *accel) {
         }
         opt->release();
     }
-    if (PE_parse_boot_argn("-irisxevideotest", nullptr, 0)) sVideoTest = true;
+    sVideoTest = !videoOff();                        // v0.70.0: on unless -irisxenovideo
     if (!sVideoTest) {
-        accel->setProperty("IrisXe-Video", "off (one-boot test: sudo nvram irisxe-videotest=1, restart)");
+        accel->setProperty("IrisXe-Video", "off (boot-arg -irisxenovideo): software video decoding");
         return;
     }
+    sStage = 3;                                      // v0.70.0: decode on VCS0 from the start
     // what Apple's Ice Lake accelerator announces (research round 33), H.264 only for now: AppleGVA loads the VA
     // driver named by IODVDBundleName. HEVC / VP9 (IOGVAHEVCDecode / IOGVAVP9Decode) need Gen12 command changes.
     accel->setProperty("IODVDBundleName", "AppleIntelICLGraphicsVADriver");
     accel->setProperty("IOGVACodec", "Gen11");
     accel->setProperty("IOGVAXDecode", "2");
     accel->setProperty("IOVARendererID", 17301632ULL, 32);
-    accel->setProperty("IrisXe-Video", "video test boot: VideoToolbox uses our decoder. sudo sysctl debug.irisxe_video=N: "
-                                       "0 record only (nothing on the GPU), 1 self-test, 2 decode on VCS0 + record, 3 decode "
-                                       "(IrisXe-VideoDecode, IrisXe-VideoEngine)");
+    accel->setProperty("IrisXe-Video", "on: VideoToolbox uses our decoder (H.264 on VCS0). sudo sysctl debug.irisxe_video=N: "
+                                       "0 record only (nothing on the GPU), 1 self-test, 2 decode + record, 3 decode (default) "
+                                       "| boot-arg -irisxenovideo: off (IrisXe-VideoDecode, IrisXe-VideoEngine)");
     videoPublish();
 }
 
@@ -518,7 +518,6 @@ static void xeCountsText(char *b, UInt32 len) {
 //   job has already ended) and its pending word cleared, as Apple's endCommandStream does with its stamp.
 // Anything we cannot resolve (an unknown codec token, an unresolved patch address): the job is not run and the
 // stream fails (ok flag 0) - the app then decodes in software. 3 GPU timeouts in one boot: decoding switches off.
-static int sStage;                       // 0..3
 static bool sDecodeOff;                  // after 3 timeouts
 static UInt32 sVRowFixed;                // v0.69.8
 static UInt32 sVHangs, sVRun, sVFail, sVNoRun, sVBadPatch, sVUnknownTok, sVFences, sVOtherCtx, sVAttrFix;
