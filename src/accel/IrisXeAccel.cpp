@@ -280,13 +280,13 @@ static int sysctlAsync SYSCTL_HANDLER_ARGS {
     int v = IrisXeAsyncMode();
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr) return err;
-    if (v < 0 || v > 1) return EINVAL;
+    if (v < 0 || v > 2) return EINVAL;                // v0.69.6: 2 = WindowServer in the background too (old behaviour)
     if (v && version_major != 24) return ENOTSUP;
     gIrisXeAsync = v;
     return 0;
 }
 SYSCTL_PROC(_debug, OID_AUTO, irisxe_async, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlAsync, "I",
-            "1: command buffers complete asynchronously (macOS 15), 0: wait for the GPU in the queue");
+            "1: programs' command buffers complete asynchronously (macOS 15), 2: WindowServer's too, 0: wait for the GPU in the queue");
 // v0.63.1: sudo sysctl debug.irisxe_flush=1 - between the draws of a GPU job, flush the GPU's caches only when a draw
 // reads what an earlier draw of the job wrote (or writes what it read, or clears); 0 = after every draw (default).
 // sudo sysctl debug.irisxe_batch=N - up to N draws (1..8) per GPU job; 0 = IrisXeCore's default (4).
