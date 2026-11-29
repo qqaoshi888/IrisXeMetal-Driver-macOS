@@ -709,7 +709,7 @@ static bool sCbWork;                              // v0.68.40: this command buff
 static void workSignal(UInt32 v);                 // v0.68.40 (below)
 static UInt64 sCbEv[8] __attribute__((aligned(16)));
 static volatile UInt32 *sStampPtr;
-static UInt64 sAsyncCbs, sAsyncSignals, sAsyncTimeouts, sAsyncInline;
+static UInt64 sAsyncCbs, sAsyncSignals, sAsyncTimeouts, sAsyncInline, sWsSync;
 struct AsyncDone { UInt32 v, seq; };
 static AsyncDone sRing[256];
 static UInt32 sRingHead, sRingTail;               // head = next to signal, tail = next free
@@ -720,8 +720,8 @@ static void asyncState(const char *why) {
     strlcpy(sAsyncWhy, why, sizeof(sAsyncWhy));
     if (!IrisXeAccelerator::sInstance) return;
     char t[300];
-    snprintf(t, sizeof(t), "%s | %llu command buffers completed later, %llu signalled, %llu GPU timeouts, %llu waited in the queue (ring full)",
-             sAsyncWhy, sAsyncCbs, sAsyncSignals, sAsyncTimeouts, sAsyncInline);
+    snprintf(t, sizeof(t), "%s | %llu command buffers completed later, %llu signalled, %llu GPU timeouts, %llu waited in the queue (ring full) | WindowServer draw jobs waited for (v0.69.6): %llu",
+             sAsyncWhy, sAsyncCbs, sAsyncSignals, sAsyncTimeouts, sAsyncInline, sWsSync);
     IrisXeAccelerator::sInstance->setProperty("IrisXe-AsyncState", t);
 }
 // an IOAccelEvent: 8 slots of (stamp index, value); index -1 = empty
@@ -1225,7 +1225,6 @@ static IRISXE_SLOT_RET runDraw(IOAccelCommandQueue *q, IrisXeAccelerator *ax, IO
     trace(q, 5, batch[0].vertexCount, batch[0].clearMask);
     uint64_t tDraw = mach_absolute_time();
     // v0.63.0: debug.irisxe_async - the last job is left running; the command buffer completes later
-    bool wantAsync = IrisXeAsyncMode() && ax->coreABI() >= 10 && asyncCheck(q, ax);
     // v0.68.40: the worker runs the draws (needs background completion: the stamp)
     // v0.68.43: not WindowServer's own draws. With them in the worker, the screen sometimes showed a frame before it
     // was finished (short horizontal lines on Dock hover / in windows, gone with the worker off). WindowServer runs
@@ -1233,6 +1232,14 @@ static IRISXE_SLOT_RET runDraw(IOAccelCommandQueue *q, IrisXeAccelerator *ax, IO
     char who[32] = "?";
     proc_selfname(who, sizeof(who));
     const bool isWS = !strcmp(who, "WindowServer");
+    // v0.69.6: the same for background completion itself. With debug.irisxe_async=1 the screen sometimes showed lines
+    // for a moment in every program (Desktop, Finder, Claude; gone with async=0): WindowServer's composite of the
+    // screen went out before its GPU job had ended. WindowServer's command buffers now wait for their GPU work again
+    // (the programs' own command buffers still complete in the background - that is where the speed came from; their
+    // jobs run before WindowServer's on the one render engine, so what it composites is finished).
+    // debug.irisxe_async=2: WindowServer in the background too (the v0.68.33 - v0.69.5 behaviour, for comparison).
+    bool wantAsync = IrisXeAsyncMode() && (!isWS || IrisXeAsyncMode() >= 2) && ax->coreABI() >= 10 && asyncCheck(q, ax);
+    if (isWS && IrisXeAsyncMode() == 1) sWsSync++;
     if (wantAsync && !isWS && workerOn() && workStart()) {
         XeWork *w = workSlot();
         w->kind = 0; w->space = (UInt32)space; w->cnt = cnt; w->v = 0;

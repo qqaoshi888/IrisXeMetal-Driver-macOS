@@ -1156,7 +1156,7 @@ static void xe_register(void) {
     }
     os_log(gLog, "IrisXeMTL: enabled in %{public}s (pid %d)%{public}s", getprogname(), getpid(),
            desktopThisBoot() ? " - desktop test this boot"
-           : videoAppHere(getprogname()) ? " - video test boot"
+           : videoAppHere(getprogname()) ? " - hardware video decoding"
            : gListSource == 1 ? " - listed in /Library/Preferences/irisxe-apps"
            : gListSource == 2 ? " - built-in app list"
            : gListSource == 3 ? " - listed in NVRAM irisxe-apps" : "");   // v0.51.0, v0.65.0, v0.68.4

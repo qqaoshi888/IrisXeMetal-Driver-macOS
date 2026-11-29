@@ -4,6 +4,9 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <libkern/libkern.h>
+#include <sys/errno.h>
+#include "apple/IOAccelEventMachine2.h"
+#include "../IrisXeSpaceABI.h"
 
 OSDefineMetaClassAndStructors(IrisXeVideoContext, IOAccelVideoContext2)
 // the family's IOAccelContext2::getTargetAndMethodForIndex (exported; our generated header lists only a class's own
@@ -12,6 +15,8 @@ extern "C" IOExternalMethod *_ZN15IOAccelContext226getTargetAndMethodForIndexEPP
 
 // ---------------------------------------------------------------- test switch (one boot)
 static bool sVideoTest;
+static void videoPublish();             // v0.69.0 (below)
+static int sStage;                      // debug.irisxe_video 0..3 (v0.70.0: 3 from the start)
 static IrisXeAccelerator *sVideoAccel;
 bool IrisXeVideoTestOn() { return sVideoTest; }
 // v0.68.5: populateAccelConfig runs inside the family's start, before IrisXeVideoTestStart reads (and erases) the
@@ -19,12 +24,10 @@ bool IrisXeVideoTestOn() { return sVideoTest; }
 // driver reads (IOAccelResourceGetClientSharedPrivate) - NULL without it (VTDecoderXPCService crash, v0.68.4).
 static UInt32 sROPriv;
 UInt32 IrisXeROPrivateSize() { return sROPriv; }
-bool IrisXeVideoTestPending() {
-    bool on = PE_parse_boot_argn("-irisxevideotest", nullptr, 0);
-    IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane);
-    if (opt) { if (opt->getProperty("irisxe-videotest")) on = true; opt->release(); }
-    return on;
-}
+// v0.70.0: hardware video decoding is ON on every boot (it was a one-boot test: nvram irisxe-videotest). Boot-arg
+// -irisxenovideo: off - no decoder announced, VideoToolbox decodes in software as before v0.68.
+static bool videoOff() { return PE_parse_boot_argn("-irisxenovideo", nullptr, 0); }
+bool IrisXeVideoTestPending() { return !videoOff(); }
 void IrisXeVideoSetROPrivate(UInt32 n) { sROPriv = n; }
 
 void IrisXeVideoTestStart(IrisXeAccelerator *accel) {
@@ -38,19 +41,22 @@ void IrisXeVideoTestStart(IrisXeAccelerator *accel) {
         }
         opt->release();
     }
-    if (PE_parse_boot_argn("-irisxevideotest", nullptr, 0)) sVideoTest = true;
+    sVideoTest = !videoOff();                        // v0.70.0: on unless -irisxenovideo
     if (!sVideoTest) {
-        accel->setProperty("IrisXe-Video", "off (one-boot test: sudo nvram irisxe-videotest=1, restart)");
+        accel->setProperty("IrisXe-Video", "off (boot-arg -irisxenovideo): software video decoding");
         return;
     }
+    sStage = 3;                                      // v0.70.0: decode on VCS0 from the start
     // what Apple's Ice Lake accelerator announces (research round 33), H.264 only for now: AppleGVA loads the VA
     // driver named by IODVDBundleName. HEVC / VP9 (IOGVAHEVCDecode / IOGVAVP9Decode) need Gen12 command changes.
     accel->setProperty("IODVDBundleName", "AppleIntelICLGraphicsVADriver");
     accel->setProperty("IOGVACodec", "Gen11");
     accel->setProperty("IOGVAXDecode", "2");
     accel->setProperty("IOVARendererID", 17301632ULL, 32);
-    accel->setProperty("IrisXe-Video", "RECORD-ONLY test this boot: video contexts accept and record command streams, "
-                                       "nothing runs on the GPU (IrisXe-VideoRecord)");
+    accel->setProperty("IrisXe-Video", "on: VideoToolbox uses our decoder (H.264 on VCS0). sudo sysctl debug.irisxe_video=N: "
+                                       "0 record only (nothing on the GPU), 1 self-test, 2 decode + record, 3 decode (default) "
+                                       "| boot-arg -irisxenovideo: off (IrisXe-VideoDecode, IrisXe-VideoEngine)");
+    videoPublish();
 }
 
 // ---------------------------------------------------------------- the record
@@ -141,13 +147,15 @@ static void recordToken(const UInt8 *info, UInt32 ctype) {
 
 // v0.68.17 (defined below)
 struct XeSurf;
-#define XE_SURF_N     32
+#define XE_SURF_N     31          // v0.69.0: slot 31 (0x1F800000) = the video batch buffer
 static void surfForget(IOAccelResource2 *r);
 // ---------------------------------------------------------------- v0.68.15: texture ids -> resources
 // RO private +8 holds each resource's texture id (1..4095; the VA driver may pick its own for its surfaces, so the
 // same id can exist in several processes): up to 4 resources per id, told apart by their process.
 extern "C" void *_ZNK16IOAccelResource210getGPUTaskEv(const IOAccelResource2 *);
 UInt64 irisxeFindMemoryVA(IOAccelTask *task, const void *mem, UInt64 *lenOut);   // IrisXeAccelMachines.cpp
+int irisxeMapForGPU(IrisXeAccelerator *ax, IOAccelTask *task, UInt64 va, UInt64 len);
+static UInt32 sVMapOk, sVMapFail;        // v0.69.9
 struct XeIdSlot { IOAccelResource2 *r[4]; };
 static XeIdSlot sIds[4096];
 static IOLock *sIdLock;
@@ -201,12 +209,31 @@ extern "C" uint64_t _ZNK9IOSurface14getPlaneOffsetEj(const IOSurface *, unsigned
 int irisxeTaskSpace(IrisXeAccelerator *ax, IOAccelTask *task);
 #define XE_SURF_BASE  0x10000000ULL
 #define XE_SURF_SLOT  0x00800000ULL
-struct XeSurf { IOAccelResource2 *owner; IOSurface *surf; void *task; int space; UInt64 va; UInt32 pages; IOMemoryDescriptor *md; };
+// v0.69.5: Apple's VA driver asks the decoder for Y-major TILED pictures (MFX_SURFACE_STATE tiled + tile walk; on
+// a real Intel Mac Apple's driver keeps a tiled GPU copy of the IOSurface - kIntelTileMode / kIntelVidMemRowBytes,
+// IGAccelResource::calculateIOSurfaceDeviceCacheVRAMBytes, round 50 - and converts it for the CPU side). v0.69.4 let
+// the decoder write tiles straight into the linear IOSurface: green stripes. Now every 2-plane 8-bit 4:2:0 surface
+// ('420v' / '420f') gets a TILED SHADOW: pitch = Y width rounded up to 128 bytes, each plane's rows rounded up to 32,
+// the UV plane right after the Y plane. The decoder only ever sees the shadow (mapped in the surface's slot); after
+// each decode job the frame it wrote (MFX_PIPE_BUF_ADDR_STATE pre / post deblocking output) is de-tiled by the CPU
+// into the IOSurface (about 1 ms for 1080p). Other surfaces are mapped linear as before.
+// v0.69.5 also: the pitch is the plane's bytes per row (v0.69.4 used getBytesPerRow, meaningless for 2 planes: 964).
+extern "C" uint64_t _ZNK9IOSurface19getPlaneBytesPerRowEj(const IOSurface *, unsigned int);
+extern "C" uint32_t _ZNK9IOSurface13getPlaneCountEv(const IOSurface *);
+struct XeSurf {
+    IOAccelResource2 *owner; IOSurface *surf; void *task; int space; UInt64 va; UInt32 pages; IOMemoryDescriptor *md;
+    IOBufferMemoryDescriptor *sh; IOMemoryMap *map;     // v0.69.5: tiled shadow, kernel mapping of the IOSurface
+    UInt32 P, rows[2], off[2], w, h[2], so[2], bpr[2];   //   shadow pitch / plane rows / plane offsets; surface geometry
+    UInt32 detiles;
+};
 static XeSurf sSurf[XE_SURF_N];
 static UInt32 sSurfStat[4];               // mapped, reused, failed, unmapped
+static UInt32 sShadowed, sDetiled, sDetileUs;
 static void surfUnmap(XeSurf &e) {
     if (!e.surf) return;
     if (sVideoAccel && e.space >= 0 && e.pages) sVideoAccel->coreUnmapPages((UInt32)e.space, e.va, e.pages);
+    if (e.map) e.map->release();
+    if (e.sh) { e.sh->complete(); e.sh->release(); }
     if (e.md) { e.md->complete(); e.md->release(); }
     e = XeSurf{};
     sSurfStat[3]++;
@@ -214,19 +241,126 @@ static void surfUnmap(XeSurf &e) {
 static void surfForget(IOAccelResource2 *r) {
     for (int i = 0; r && i < XE_SURF_N; i++) if (sSurf[i].owner == r) surfUnmap(sSurf[i]);
 }
-// GPU address of resource r (an IOSurface plane) in process `task`; *pitch = the surface's bytes per row
+static bool mapPages(int space, UInt64 va, IOMemoryDescriptor *md, UInt32 pages) {
+    UInt64 pa[64];
+    for (UInt32 done = 0; done < pages; ) {
+        UInt32 n = 0;
+        while (n < 64 && done + n < pages) {
+            IOByteCount seg = 0;
+            addr64_t p = md->getPhysicalSegment((IOByteCount)(done + n) * 4096, &seg, kIOMemoryMapperNone);
+            if (!p) break;
+            pa[n++] = p & ~0xFFFULL;
+        }
+        if (!n || !sVideoAccel->coreMapPages((UInt32)space, va + (UInt64)done * 4096, pa, n)) return false;
+        done += n;
+    }
+    return true;
+}
+// the tiled shadow for a 2-plane 4:2:0 surface (false: map it linear)
+static bool surfShadow(XeSurf &e, IOSurface *sf) {
+    UInt32 fmt = sf->getPixelFormat();
+    if ((fmt != 0x34323076u && fmt != 0x34323066u) || _ZNK9IOSurface13getPlaneCountEv(sf) != 2) return false;
+    UInt32 w = (UInt32)sf->getWidth(), h = (UInt32)sf->getHeight();
+    if (!w || !h || w > 4096 || h > 4096) return false;
+    e.w = w; e.h[0] = h; e.h[1] = (h + 1) / 2;
+    for (UInt32 p = 0; p < 2; p++) {
+        e.so[p]  = (UInt32)_ZNK9IOSurface14getPlaneOffsetEj(sf, p);
+        e.bpr[p] = (UInt32)_ZNK9IOSurface19getPlaneBytesPerRowEj(sf, p);
+        if (e.bpr[p] < w) return false;
+    }
+    e.P = (w + 127) & ~127u;
+    e.rows[0] = (e.h[0] + 31) & ~31u; e.rows[1] = (e.h[1] + 31) & ~31u;
+    e.off[0] = 0; e.off[1] = e.P * e.rows[0];
+    UInt64 size = (UInt64)e.P * (e.rows[0] + e.rows[1]);
+    if (size > XE_SURF_SLOT) return false;
+    IOMemoryMap *m = e.md->map();
+    if (!m) return false;
+    IOBufferMemoryDescriptor *sh = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut, size, 4096);
+    if (!sh || sh->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(sh); m->release(); return false; }
+    bzero(sh->getBytesNoCopy(), size);
+    e.sh = sh; e.map = m;
+    e.pages = (UInt32)(size / 4096);
+    return true;
+}
+// Y-major tiles (128 bytes x 32 rows, 16-byte columns of 32 rows each) -> the linear IOSurface
+static void surfDetile(XeSurf &e) {
+    if (!e.sh || !e.map) return;
+    uint64_t t0; clock_get_uptime(&t0);
+    const UInt8 *sh = (const UInt8 *)e.sh->getBytesNoCopy();
+    UInt8 *dst = (UInt8 *)e.map->getVirtualAddress();
+    UInt64 dlen = e.map->getLength();
+    const UInt32 tilesPerRow = e.P >> 7;
+    for (UInt32 p = 0; p < 2; p++) {
+        const UInt8 *src = sh + e.off[p];
+        for (UInt32 y = 0; y < e.h[p]; y++) {
+            UInt64 d = (UInt64)e.so[p] + (UInt64)y * e.bpr[p];
+            if (d + e.w > dlen) break;
+            UInt8 *row = dst + d;
+            const UInt8 *trow = src + (UInt64)(y >> 5) * tilesPerRow * 4096 + (y & 31) * 16;
+            for (UInt32 x = 0; x < e.w; x += 16) {
+                const UInt8 *s16 = trow + (UInt64)(x >> 7) * 4096 + ((x & 127) >> 4) * 512;
+                UInt32 n = e.w - x < 16 ? e.w - x : 16;
+                memcpy(row + x, s16, n);
+            }
+        }
+    }
+    uint64_t t1; clock_get_uptime(&t1);
+    UInt64 ns; absolutetime_to_nanoseconds(t1 - t0, &ns);
+    sDetileUs = (UInt32)(ns / 1000);
+    sDetiled++; e.detiles++;
+}
+// after a decode job: de-tile the picture(s) the job wrote
+static void surfDetileJob(const UInt32 *b, UInt32 n) {
+    for (UInt32 i = 0; i + 6 < n; i++) {
+        if (b[i] != 0x70020042u) continue;                     // MFX_PIPE_BUF_ADDR_STATE (Gen11 / Gen12: 68 dwords)
+        UInt64 out[2] = { b[i + 1] | ((UInt64)b[i + 2] << 32), b[i + 4] | ((UInt64)b[i + 5] << 32) };
+        int done = -1;
+        for (int k = 0; k < 2; k++) {
+            UInt64 a = out[k] & ~0xFFFULL;
+            if (a < XE_SURF_BASE || a >= XE_SURF_BASE + (UInt64)XE_SURF_N * XE_SURF_SLOT) continue;
+            int slot = (int)((a - XE_SURF_BASE) / XE_SURF_SLOT);
+            if (slot == done || !sSurf[slot].surf) continue;
+            surfDetile(sSurf[slot]);
+            done = slot;
+        }
+        return;
+    }
+}
+// GPU address of resource r (an IOSurface plane) in process `task`; *pitch = that plane's bytes per row
 static UInt64 surfVA(IOAccelResource2 *r, void *task, UInt32 *pitch) {
     if (pitch) *pitch = 0;
     const UInt8 *me = (const UInt8 *)r;
     if (!r || me[0x14] != 0x82 || !sVideoAccel) return 0;
-    IOSurface *sf = *(IOSurface * const *)(me + 0xe0);
-    if (!sf) return 0;
-    UInt32 plane = *(const UInt32 *)(me + 0xf8);
-    UInt64 poff = _ZNK9IOSurface14getPlaneOffsetEj(sf, plane);
-    if (pitch) *pitch = (UInt32)sf->getBytesPerRow();
+    // v0.69.2 (research round 50, IOAccelResource2::newResourceWithIOSurface / ...WithIOSurfaceDeviceCache, the same
+    // on Sequoia and Tahoe): an IOSurface resource the VA driver uses is a VIEW of a storage resource:
+    //   view +0xe0 = the storage resource (IOSurfaceDeviceCache +0x20), +0xf8 = plane, +0xfc = byte offset of that
+    //   plane (IOSurface client-aligned offset + plane offset, computed by the family)
+    //   storage: +0xe byte has 0x20 set, +0xe0 = the IOSurfaceDeviceCache, whose +0x10 = the IOSurface
+    // v0.69.0 used view +0xe0 as the IOSurface, v0.69.1 (view +0xe0) +0x10: both kernel panics.
+    auto kptr = [](const void *p) { return (UInt64)p >= 0xffffff8000000000ULL; };   // a kernel address at all
+    const UInt8 *stor = nullptr;
+    UInt32 poff = 0, plane = 0;
+    if (me[0x0e] & 0x20) stor = me;                                  // the storage resource itself
+    else {
+        const UInt8 *v = *(const UInt8 * const *)(me + 0xe0);
+        if (kptr(v) && (v[0x0e] & 0x20)) { stor = v; poff = *(const UInt32 *)(me + 0xfc); plane = *(const UInt32 *)(me + 0xf8); }
+    }
+    if (!stor) { sSurfStat[2]++; return 0; }
+    const UInt8 *dc = *(const UInt8 * const *)(stor + 0xe0);
+    IOSurface *sf = kptr(dc) ? *(IOSurface * const *)(dc + 0x10) : nullptr;
+    if (!kptr(sf)) { sSurfStat[2]++; return 0; }
+    auto answer = [&](XeSurf &e) -> UInt64 {
+        if (e.sh) {                                                  // tiled shadow
+            UInt32 pl = plane > 1 ? 1 : plane;
+            if (pitch) *pitch = e.P;
+            return e.va + e.off[pl];
+        }
+        if (pitch) *pitch = (UInt32)_ZNK9IOSurface19getPlaneBytesPerRowEj(sf, plane);
+        return e.va + poff;
+    };
     int freeSlot = -1;
     for (int i = 0; i < XE_SURF_N; i++) {
-        if (sSurf[i].surf == sf && sSurf[i].task == task) { sSurfStat[1]++; return sSurf[i].va + poff; }
+        if (sSurf[i].surf == sf && sSurf[i].task == task) { sSurfStat[1]++; return answer(sSurf[i]); }
         if (!sSurf[i].surf && freeSlot < 0) freeSlot = i;
     }
     if (freeSlot < 0) { sSurfStat[2]++; return 0; }
@@ -236,23 +370,15 @@ static UInt64 surfVA(IOAccelResource2 *r, void *task, UInt32 *pitch) {
     if (space < 0 || !md || !len || len > XE_SURF_SLOT || md->prepare() != kIOReturnSuccess) { sSurfStat[2]++; return 0; }
     md->retain();
     XeSurf &e = sSurf[freeSlot];
-    e = XeSurf{ r, sf, task, space, XE_SURF_BASE + (UInt64)freeSlot * XE_SURF_SLOT, (UInt32)((len + 4095) / 4096), md };
-    UInt64 pa[64];
-    for (UInt32 done = 0; done < e.pages; ) {
-        UInt32 n = 0;
-        while (n < 64 && done + n < e.pages) {
-            IOByteCount seg = 0;
-            addr64_t p = md->getPhysicalSegment((IOByteCount)(done + n) * 4096, &seg, kIOMemoryMapperNone);
-            if (!p) break;
-            pa[n++] = p & ~0xFFFULL;
-        }
-        if (!n || !sVideoAccel->coreMapPages((UInt32)space, e.va + (UInt64)done * 4096, pa, n)) {
-            e.pages = done; surfUnmap(e); sSurfStat[2]++; return 0;
-        }
-        done += n;
-    }
+    e = XeSurf{};
+    e.owner = r; e.surf = sf; e.task = task; e.space = space; e.md = md;
+    e.va = XE_SURF_BASE + (UInt64)freeSlot * XE_SURF_SLOT;
+    bool tiled = surfShadow(e, sf);
+    if (!tiled) e.pages = (UInt32)((len + 4095) / 4096);
+    if (!mapPages(space, e.va, tiled ? (IOMemoryDescriptor *)e.sh : md, e.pages)) { surfUnmap(e); sSurfStat[2]++; return 0; }
+    if (tiled) sShadowed++;
     sSurfStat[0]++;
-    return e.va + poff;
+    return answer(e);
 }
 
 // v0.68.15: dry run of Apple's CodecHAL patch token (IGAccelVideoContext::patch_codechal_command_buffer, round 47):
@@ -273,7 +399,17 @@ static IOAccelResource2 *sharedLookup(void *shared, UInt32 id, void *task, UInt6
     const UInt8 *me = (const UInt8 *)r;
     const void *mem = *(void * const *)(me + 0x88);
     if (!mem) mem = *(void * const *)(me + 0x80);
-    if (va) *va = irisxeFindMemoryVA((IOAccelTask *)task, mem, len);
+    UInt64 l = 0;
+    UInt64 v = irisxeFindMemoryVA((IOAccelTask *)task, mem, &l);
+    // v0.69.9: make sure every page of the buffer is in the process's GPU page tables. Our memory maps are only
+    // wired + written into the page tables when a Metal command buffer uses them (mapForGPU); the VA driver's data
+    // buffers (the bitstream, motion vectors, ...) never go through Metal, so the decoder read our zero scratch page
+    // instead of most of the video data: the first macroblock row right, then prediction without any detail.
+    if (v && l && sVideoAccel) {
+        if (irisxeMapForGPU(sVideoAccel, (IOAccelTask *)task, v, l) < 0) sVMapFail++; else sVMapOk++;
+    }
+    if (va) *va = v;
+    if (len) *len = l;
     return (IOAccelResource2 *)r;
 }
 // resolve one patch-list resource id: GPU address (+ pitch for picture buffers)
@@ -370,6 +506,166 @@ static void xeCountsText(char *b, UInt32 len) {
         o += (UInt32)snprintf(b + o, len - o, "%s 0x%x->0x%x x%u, ", sCounts[i].kind, sCounts[i].id, sCounts[i].res, sCounts[i].n);
 }
 
+// ---------------------------------------------------------------- v0.69.0: hardware decoding on VCS0
+// debug.irisxe_video (IrisXeAccel.cpp): 0 record only, 1 self-test (stage A), 2 decode + record, 3 decode.
+// Per Media-context command stream (research rounds 45-49, Apple's IGAccelVideoContext):
+//   SetFence token (0x80xx): token +8 = fence slot (checked against the family's fence memory sizes), kept here
+//   BatchBufferStart (0x81xx): token +8 = resource id, +0xc = offset: its GPU address into the MI_BATCH_BUFFER_START
+//   CodecHAL (0x82xx): the patch list, applied in place to the command buffer (as Apple does)
+//   end of stream: the commands (info +0x30 byte offset, +0x34 dwords; the last 2 dwords are room for
+//   MI_BATCH_BUFFER_END) are copied into our batch buffer, mapped into the process's GPU space at 0x1F800000, and
+//   run on VCS0 (IrisXeCore, synchronously). Then the frame's fence slot is set to an empty event (= passed: the
+//   job has already ended) and its pending word cleared, as Apple's endCommandStream does with its stamp.
+// Anything we cannot resolve (an unknown codec token, an unresolved patch address): the job is not run and the
+// stream fails (ok flag 0) - the app then decodes in software. 3 GPU timeouts in one boot: decoding switches off.
+static bool sDecodeOff;                  // after 3 timeouts
+static UInt32 sVRowFixed;                // v0.69.8
+static UInt32 sVHangs, sVRun, sVFail, sVNoRun, sVBadPatch, sVUnknownTok, sVFences, sVOtherCtx, sVAttrFix;
+static UInt64 sVGpuUs;
+static IOLock *sVJobLock;
+static IOBufferMemoryDescriptor *sVBatch;
+static UInt64 sVBatchPA[130];
+static const UInt64 kVBatchVA = XE_SURF_BASE + 31 * XE_SURF_SLOT;
+static const UInt32 kVBatchPages = 130;  // 512 KB of commands + MI_BATCH_BUFFER_END
+static char sVSelf[1500] = "not run (sudo sysctl debug.irisxe_video=1)";
+
+static void videoPublish() {
+    if (!sVideoAccel) return;
+    char t[2000];
+    snprintf(t, sizeof(t), "stage %d%s | jobs run %u (GPU %llu us average), failed %u, timeouts %u | not run: %u (unresolved "
+             "patch addresses %u, unknown codec tokens %u) | fences passed %u | streams of other contexts %u | "
+             "compression bits cleared %u | tiled shadows %u, frames de-tiled %u (last %u us) | row stores moved to memory %u | data buffers mapped %u (failed %u) | self-test: %s",
+             sStage, sDecodeOff ? " (OFF after 3 GPU timeouts)" : "", sVRun, sVRun ? sVGpuUs / sVRun : 0ULL, sVFail, sVHangs,
+             sVNoRun, sVBadPatch, sVUnknownTok, sVFences, sVOtherCtx, sVAttrFix, sShadowed, sDetiled, sDetileUs, sVRowFixed, sVMapOk, sVMapFail, sVSelf);
+    sVideoAccel->setProperty("IrisXe-VideoDecode", t);
+}
+int IrisXeVideoStage() { return sStage; }
+int IrisXeVideoSetStage(int v) {
+    if (v < 0 || v > 3) return EINVAL;
+    if (!sVideoAccel) return ENODEV;
+    if (v == 1) {                                    // stage A: the self-test, the stage stays as it was
+        int r = sVideoAccel->coreVideoSelfTest(100, true, sVSelf, sizeof(sVSelf));
+        if (r == -10) strlcpy(sVSelf, "IrisXeCore v0.69.0 or newer needed (install it too, restart)", sizeof(sVSelf));
+        videoPublish();
+        return 0;
+    }
+    sStage = v;
+    if (v >= 2) sDecodeOff = false, sVHangs = 0;     // a new try
+    videoPublish();
+    return 0;
+}
+static bool videoBatchReady() {
+    if (sVBatch) return true;
+    if (!sVJobLock) sVJobLock = IOLockAlloc();
+    IOBufferMemoryDescriptor *m = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut, kVBatchPages * 4096, 4096);
+    if (!m || m->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(m); return false; }
+    for (UInt32 i = 0; i < kVBatchPages; i++) {
+        IOByteCount seg = 0;
+        addr64_t p = m->getPhysicalSegment((IOByteCount)i * 4096, &seg, kIOMemoryMapperNone);
+        if (!p) { m->complete(); m->release(); return false; }
+        sVBatchPA[i] = p & ~0xFFFULL;
+    }
+    sVBatch = m;
+    return sVJobLock != nullptr;
+}
+// v0.69.8: ROW-STORE SCRATCH BUFFERS. Apple's Gen11 commands put the four AVC row stores (BSD/MPC and MPR in
+// MFX_BSP_BUF_BASE_ADDR_STATE, intra and deblocking in MFX_PIPE_BUF_ADDR_STATE) into the decoder's INTERNAL storage:
+// memory-attribute bit 12 ("row store scratch buffer cache select") set, the "address" an offset into that storage
+// (0x0 / 0x2000 / 0x4000 / 0x6000). Gen12's internal storage is laid out differently, so these offsets point at the
+// wrong places: the irisxe-vtdecode --compare pictures (v0.69.7) had the first row of macroblocks right and everything
+// below it smeared - each row is predicted from the row store of the row above. Now each of the four gets a real
+// 256 KB buffer of ours in the process's GPU space (right after the batch buffer, 0x1F900000) and bit 12 is cleared.
+static IOBufferMemoryDescriptor *sVRow;
+static UInt64 sVRowPA[256];
+static const UInt64 kVRowVA = kVBatchVA + 0x100000;
+static const UInt32 kVRowPages = 256;                  // 4 x 256 KB (4096 pixels wide = 256 macroblocks x 1 KB)
+static bool videoRowReady() {
+    if (sVRow) return true;
+    IOBufferMemoryDescriptor *m = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut, kVRowPages * 4096, 4096);
+    if (!m || m->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(m); return false; }
+    for (UInt32 i = 0; i < kVRowPages; i++) {
+        IOByteCount seg = 0;
+        addr64_t p = m->getPhysicalSegment((IOByteCount)i * 4096, &seg, kIOMemoryMapperNone);
+        if (!p) { m->complete(); m->release(); return false; }
+        sVRowPA[i] = p & ~0xFFFULL;
+    }
+    bzero(m->getBytesNoCopy(), kVRowPages * 4096);
+    sVRow = m;
+    return true;
+}
+// address (2 dwords) + attribute at b[at]: if the attribute selects internal storage, our buffer `k` instead
+static void rowFix(UInt32 *b, UInt32 at, UInt32 k) {
+    if (!(b[at + 2] & (1u << 12))) return;
+    UInt64 va = kVRowVA + (UInt64)k * 0x40000;
+    b[at] = (UInt32)va; b[at + 1] = (UInt32)(va >> 32);
+    b[at + 2] &= ~(1u << 12);
+    sVRowFixed++;
+}
+static void rowFixJob(UInt32 *b, UInt32 n) {
+    for (UInt32 i = 0; i + 19 < n; i++) {
+        if (b[i] == 0x70020042u) { rowFix(b, i + 13, 2); rowFix(b, i + 16, 3); }      // intra, deblocking row store
+        else if (b[i] == 0x70040008u) { rowFix(b, i + 1, 0); rowFix(b, i + 4, 1); }   // BSD/MPC, MPR row store
+    }
+}
+
+// the CodecHAL patch list, applied to the command buffer itself. Returns the number of entries it could not apply.
+// Memory-attribute dwords right after a patched address (small values, no address bits) lose the Gen12 compression
+// bits 9 / 10 (Apple's Gen11 values never mean compression on Gen12 surfaces we map).
+static UInt32 applyCodecHAL(const UInt32 *tok, UInt32 sizeDw, void *task, void *shared, const UInt8 *info, bool rec) {
+    if (!tok || sizeDw < 8) return 0;
+    UInt32 *cmd = *(UInt32 * const *)(info + 0x00);
+    const UInt8 *base = *(const UInt8 * const *)(info + 0x08);
+    UInt64 cmdSize = *(const UInt64 *)(info + 0x10);
+    if (!cmd || !base || (const UInt8 *)cmd < base) return 1;
+    UInt64 cmdDw64 = (UInt64)(base + cmdSize - (const UInt8 *)cmd) / 4;
+    UInt32 cmdDw = cmdDw64 > 0xFFFFF ? 0xFFFFF : (UInt32)cmdDw64;
+    const UInt32 *e = tok + 2 + 6, *end = tok + sizeDw;
+    UInt32 bad = 0, ok = 0;
+    if (rec) { recLock(); recAdd("\n#run patch:"); recUnlock(); }
+    for (; e + 5 <= end && (e[0] & 1); e += 5) {
+        UInt32 dw0 = e[0], type = (dw0 >> 1) & 7, idx = (dw0 >> 5) & 0xFFFFF, sh = (dw0 >> 25) & 31;
+        if (type == 3) continue;                                        // skip entry
+        UInt32 id1 = e[1] & 0xFFFF, id2 = e[1] >> 16, p1 = 0, p2 = 0;
+        UInt64 va1 = 0, va2 = 0, v = 0;
+        resolveId(shared, id1, task, &va1, &p1);
+        bool good = va1 != 0;
+        switch (type) {
+            case 0: v = va1; break;
+            case 1: v = p1 ? p1 - 1 : 0; good = p1 != 0; break;
+            case 2: resolveId(shared, id2, task, &va2, &p2);
+                    v = (va2 > va1 && p1) ? (va2 - va1) / p1 : 0; good = good && va2 && p1; break;
+            default: good = false; break;
+        }
+        if (dw0 & 0x40000000) v >>= sh; else v <<= sh;
+        if ((dw0 & 0x80000000) && (e[3] | e[4])) good = false;
+        if (!good || idx + (type == 0 ? 1 : 0) >= cmdDw) { bad++; continue; }
+        UInt64 full = v + e[2];
+        if (type == 0) {
+            cmd[idx] = (UInt32)full;
+            cmd[idx + 1] = (UInt32)(full >> 32);
+            if (idx + 2 < cmdDw) {
+                UInt32 a = cmd[idx + 2];
+                if (!(a & ~0x7FFu) && (a & 0x600u)) { cmd[idx + 2] = a & ~0x600u; sVAttrFix++; }
+            }
+        } else cmd[idx] = (UInt32)(e[2] + (UInt32)v);
+        ok++;
+        if (rec) { recLock(); recAdd(" %u:%x", idx, cmd[idx]); recUnlock(); }
+    }
+    if (rec) { recLock(); recAdd(" | applied %u, unresolved %u\n", ok, bad); recUnlock(); }
+    return bad;
+}
+// the fence slot of this stream: an empty event (passed) and the pending word cleared
+static void videoPassFence(IrisXeVideoContext *c, SInt32 &slot) {
+    if (slot < 0) return;
+    UInt8 *me = (UInt8 *)c;
+    UInt8 *evMem = *(UInt8 **)(me + 0x6a8), *pend = *(UInt8 **)(me + 0x6a0);
+    UInt32 evBytes = *(UInt32 *)(me + 0x6d8), pendBytes = *(UInt32 *)(me + 0x6c8);
+    IOAccelEventMachine2 *em = sVideoAccel ? (IOAccelEventMachine2 *)sVideoAccel->eventMachine() : nullptr;
+    if (evMem && em && (UInt32)slot * 64 + 64 <= evBytes) { em->initEvent((IOAccelEvent *)(evMem + (UInt32)slot * 64)); sVFences++; }
+    if (pend && (UInt32)slot * 16 + 4 <= pendBytes) *(volatile UInt32 *)(pend + (UInt32)slot * 16) = 0;
+    slot = -1;
+}
+
 // ---------------------------------------------------------------- the context
 IOAccelDataBufferLimits IrisXeVideoContext::getDataBufferLimits() {
     // as Apple's Intel video context (IGAccelVideoContext::getDataBufferLimits, round 35): the family's limits, then
@@ -406,6 +702,38 @@ IRISXE_SLOT_RET IrisXeVideoContext::processSidebandToken(IOAccelCommandStreamInf
         return r;
     }
     recordToken(p, xeType);
+    if (sStage >= 2 && (xeType == 0x101 || (id >> 8) == 0x80)) {   // v0.69.0: decoding on VCS0 (fences: every context)
+        const UInt32 *tok = *(const UInt32 * const *)(p + 0x18);
+        UInt16 sz = *(const UInt16 *)(p + 0x22);
+        UInt32 g = id >> 8;
+        void *task = (void *)getGPUTask(), *shared = *(void **)((UInt8 *)this + 0x5a0);
+        if (g == 0x80) {                                     // SetFence
+            UInt32 slot = tok && sz >= 3 ? tok[2] : 0xFFFFFFFFu;
+            UInt32 pendBytes = *(UInt32 *)((UInt8 *)this + 0x6c8), evBytes = *(UInt32 *)((UInt8 *)this + 0x6d8);
+            if (slot != 0xFFFFFFFFu && (UInt64)slot * 16 < pendBytes && (UInt64)slot * 64 < evBytes) xeFence = (SInt32)slot;
+            else xeBad = true;
+        } else if (g == 0x81) {                              // BatchBufferStart
+            UInt32 *cmd = *(UInt32 * const *)(p + 0x00);
+            const UInt8 *base = *(const UInt8 * const *)(p + 0x08);
+            UInt64 cmdSize = *(const UInt64 *)(p + 0x10);
+            UInt64 va = 0; UInt32 pitch = 0;
+            if (tok && sz == 4 && cmd && base && (const UInt8 *)cmd >= base && (const UInt8 *)(cmd + 3) <= base + cmdSize &&
+                resolveId(shared, tok[2], task, &va, &pitch) && va) {
+                UInt64 a = va + tok[3];
+                cmd[1] = (UInt32)a & ~3u;
+                cmd[2] = (UInt32)(a >> 32);
+            } else { xeBad = true; sVBadPatch++; }
+        } else if (g == 0x82) {                              // CodecHAL patch list
+            static UInt32 recs;
+            bool rec = sStage == 2 && recs < 4;
+            if (rec) recs++;
+            UInt32 bad = applyCodecHAL(tok, sz, task, shared, p, rec);
+            if (bad) { xeBad = true; sVBadPatch += bad; }
+        } else { xeBad = true; sVUnknownTok++; }             // a codec token Apple's Media context handles itself
+        static UInt32 n2;
+        if ((++n2 & 15) == 1) IrisXeVideoRecordPublish(sVideoAccel);
+        return 0;
+    }
     if ((id >> 8) == 0x82)                                   // v0.68.15: CodecHAL patch list, dry run
         dryRunCodecHAL(*(const UInt32 * const *)(p + 0x18), *(const UInt16 *)(p + 0x22), (void *)getGPUTask(),
                        *(void **)((UInt8 *)this + 0x5a0), p);
@@ -443,6 +771,7 @@ IRISXE_SLOT_RET IrisXeVideoContext::processDataBuffers(unsigned int n) {
 }
 IRISXE_SLOT_RET IrisXeVideoContext::beginCommandStream(IOAccelCommandStreamInfo &i) {
     IRISXE_SLOT_RET r = IOAccelVideoContext2::beginCommandStream(i);
+    xeFence = -1; xeBad = false;                             // v0.69.0
     {   // v0.68.9: the stream info after the family's begin (command buffer base / size / offsets), first 3 per context
         static UInt32 bdumps[3];
         UInt32 t = xeType >= 0x100 && xeType <= 0x102 ? xeType - 0x100 : 0;
@@ -487,9 +816,62 @@ IRISXE_SLOT_RET IrisXeVideoContext::endCommandStream(IOAccelCommandStreamInfo &i
             IrisXeVideoRecordPublish(sVideoAccel);
         }
     }
+    if (sStage >= 2) videoRunStream(i);                       // v0.69.0
     IRISXE_SLOT_RET r = IOAccelVideoContext2::endCommandStream(i);
     xeCount("end", xeType, (UInt32)r);
     return r;
+}
+
+// v0.69.0: the end of a stream: run its commands on VCS0, then pass its fence
+void IrisXeVideoContext::videoRunStream(IOAccelCommandStreamInfo &i) {
+    UInt8 *p = (UInt8 *)&i;
+    UInt32 off = *(const UInt32 *)(p + 0x30) & ~3u, n = *(const UInt32 *)(p + 0x34);
+    if (xeType != 0x101) { if (n) sVOtherCtx++; videoPassFence(this, xeFence); return; }
+    if (n < 3) { videoPassFence(this, xeFence); return; }   // fence-only stream (Apple: a stamp, no batch)
+    const UInt8 *base = *(const UInt8 * const *)(p + 0x08);
+    UInt64 size = *(const UInt64 *)(p + 0x10);
+    UInt32 cmdDw = n - 2;
+    bool fail = false;
+    if (sDecodeOff || xeBad || !base || off + 4ull * n > size || cmdDw + 2 > kVBatchPages * 1024 || !videoBatchReady()) {
+        sVNoRun++; fail = true;
+    } else {
+        int space = irisxeTaskSpace(sVideoAccel, (IOAccelTask *)getGPUTask());
+        if (space <= 0) { sVNoRun++; fail = true; }
+        else {
+            IOLockLock(sVJobLock);
+            UInt32 *b = (UInt32 *)sVBatch->getBytesNoCopy();
+            memcpy(b, base + off, cmdDw * 4ull);
+            b[cmdDw] = 0x05000000u;                          // MI_BATCH_BUFFER_END
+            b[cmdDw + 1] = 0;
+            __asm__ volatile("mfence" ::: "memory");
+            bool rows = videoRowReady();
+            if (rows) rowFixJob(b, cmdDw);                   // v0.69.8: real row-store buffers
+            __asm__ volatile("mfence" ::: "memory");
+            UInt32 pages = (cmdDw * 4 + 8 + 4095) / 4096;
+            bool mapped = sVideoAccel->coreMapPages((UInt32)space, kVBatchVA, sVBatchPA, pages) &&
+                          (!rows || sVideoAccel->coreMapPages((UInt32)space, kVRowVA, sVRowPA, kVRowPages));
+            UInt32 us = 0;
+            int r = mapped ? sVideoAccel->coreVideoRun((UInt32)space, kVBatchVA, 250, &us)   /* v0.69.3: 250 ms (was 2 s: the desktop waited) */ : -20;
+            if (r == 0) surfDetileJob(b, cmdDw);             // v0.69.5: the decoded frame -> the IOSurface (under the lock: b)
+            IOLockUnlock(sVJobLock);
+            if (r == 0) { sVRun++; sVGpuUs += us; }
+            else {
+                sVFail++; fail = true;
+                if (r == -3 || r == -9) { sVHangs++; if (sVHangs >= 3) sDecodeOff = true; }
+            }
+            static UInt32 recs;
+            if (sStage == 2 && recs < 8) {
+                recs++;
+                recLock();
+                recAdd("\n#run ctx 0x%x space %d dwords %u -> %d (%u us)", xeType, space, cmdDw, r, us);
+                recUnlock();
+                IrisXeVideoRecordPublish(sVideoAccel);
+            }
+        }
+    }
+    if (fail) p[0x3c] = 0;                                   // the stream failed: the VA driver gets an error
+    videoPassFence(this, xeFence);
+    if ((sVRun + sVFail + sVNoRun) % 32 == 1 || fail) videoPublish();
 }
 
 // v0.68.6: the family's own selectors (0..7) run as before, through a wrapper that records each one's result

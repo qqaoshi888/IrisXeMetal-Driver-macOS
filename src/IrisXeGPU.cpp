@@ -579,8 +579,11 @@ IOReturn IrisXeProbe::gpuBringUpGated() {
         WR(RC6_THRESHOLD, 50000);
         WR(MEDIA_PG_IDLE_HYST, 60);
         WR(RENDER_PG_IDLE_HYST, 60);
-        UInt32 pg = (1u << 0) | (1u << 1) | (1u << 2) |          // render, media, sampler
-                    (1u << 3) | (1u << 4) | (1u << 7) | (1u << 8);   // VCS0 + VCS2 HCP/MFX
+        // v0.69.3 test (self-test stage A2): with VDBox HCP/MFX power gating on (bits 3/4, 7/8, as i915 sets it) the
+        // MFX unit never woke up - MFX_PIPE_MODE_SELECT left the decoder busy for ever. i915 leaves that to the media
+        // driver's MI_FORCE_WAKEUP at the start of every Gen12 decode batch; Apple's Gen11 VA driver does not send
+        // one. v0.69.4: render, media and sampler power gating only.
+        UInt32 pg = (1u << 0) | (1u << 1) | (1u << 2);           // render, media, sampler
         WR(PG_ENABLE, pg);
         WR(RC_CONTROL, (1u << 31) | (1u << 18) | (1u << 27));    // HW enable | RC6 | EI mode 1
         gpuRC6On = true;
@@ -2869,6 +2872,35 @@ IOReturn IrisXeProbe::mtlSpaceOp(UInt32 op, void *argp) {
         return ok ? kIOReturnSuccess : kIOReturnNoMemory;
     }
 
+    case kXeSpaceVideoSelfTest: {                          // v0.69.0: stage A
+        static char rep[1500];
+        IOLockLock(mtlJobLock);
+        mtlFinishAsync();
+        rep[0] = 0;
+        int r = vcsSelfTest(a->count ? a->count : 100, a->tpg & 1, rep, sizeof(rep));
+        IOLockUnlock(mtlJobLock);
+        setProperty("IrisXe-VideoSelfTest", rep);
+        IOLog("IrisXeGPU: video self-test: %s\n", rep);
+        if (a->va && a->len) strlcpy((char *)(uintptr_t)a->va, rep, (size_t)a->len);
+        a->result = r;
+        return kIOReturnSuccess;
+    }
+    case kXeSpaceVideoRun: {                               // v0.69.0: one decode job of a process, on VCS0
+        IOLockLock(mtlJobLock); mtlFinishAsync();
+        int err = 0;
+        if (!a->space || !mtlSwitchSpace(a->space, &err)) {
+            IOLockUnlock(mtlJobLock);
+            a->result = a->space ? err : -5;
+            return kIOReturnSuccess;
+        }
+        UInt32 us = 0;
+        a->result = vcsRunJob(a->va, true, a->timeoutMS ? a->timeoutMS : 2000, &us);
+        a->count = us;
+        IOLockUnlock(mtlJobLock);
+        static UInt32 n;
+        if (a->result || (++n & 63) == 1) vcsPublish();
+        return kIOReturnSuccess;
+    }
     case kXeSpaceVcsTest: {                                // v0.67.0: the video engine, one test job (polled)
         static char rep[512];
         IOLockLock(mtlJobLock);                            // no Metal job submits meanwhile (forcewake)
