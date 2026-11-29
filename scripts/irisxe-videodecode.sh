@@ -1,5 +1,5 @@
 #!/bin/bash
-# IrisXe v0.69.8 hardware video decoding test (H.264 on Tiger Lake's video engine VCS0).
+# IrisXe v0.69.9 hardware video decoding test (H.264 on Tiger Lake's video engine VCS0).
 # Apple's Ice Lake video driver is allowed to use our decoder for ONE boot (the switch erases itself at the start of
 # that boot, so the boot after it is normal again). On that boot this script goes through the stages live - no more
 # restarts:
@@ -16,7 +16,7 @@ if [ "$1" = prepare ]; then
     nvram irisxe-videotest=1 && echo "== the video test is on for the next boot. Restart now, log in, wait 2 minutes, then run: sudo bash irisxe-videodecode.sh"
     exit 0
 fi
-# v0.69.8: sudo bash irisxe-videodecode.sh compare [movie.mp4]   (on the video test boot, after the normal run)
+# v0.69.9: sudo bash irisxe-videodecode.sh compare [movie.mp4]   (on the video test boot, after the normal run)
 #   decodes the same frames with the software and the hardware decoder and compares them picture by picture:
 #   640x480 Main, 1920x1080 Main, 1920x1080 High + B-frames, and the first 60 frames of the movie if you name one.
 if [ "$1" = compare ]; then
@@ -37,7 +37,7 @@ if [ "$1" = compare ]; then
     exit 0
 fi
 if ! sysctl -n debug.irisxe_video > /dev/null 2>&1; then
-    echo "IrisXeAccel is older than v0.69.8: run bash install-all.sh from this release, allow it in Privacy & Security, restart, run this again."
+    echo "IrisXeAccel is older than v0.69.9: run bash install-all.sh from this release, allow it in Privacy & Security, restart, run this again."
     exit 1
 fi
 U=$(stat -f %Su /dev/console)

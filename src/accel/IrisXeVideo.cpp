@@ -154,6 +154,8 @@ static void surfForget(IOAccelResource2 *r);
 // same id can exist in several processes): up to 4 resources per id, told apart by their process.
 extern "C" void *_ZNK16IOAccelResource210getGPUTaskEv(const IOAccelResource2 *);
 UInt64 irisxeFindMemoryVA(IOAccelTask *task, const void *mem, UInt64 *lenOut);   // IrisXeAccelMachines.cpp
+int irisxeMapForGPU(IrisXeAccelerator *ax, IOAccelTask *task, UInt64 va, UInt64 len);
+static UInt32 sVMapOk, sVMapFail;        // v0.69.9
 struct XeIdSlot { IOAccelResource2 *r[4]; };
 static XeIdSlot sIds[4096];
 static IOLock *sIdLock;
@@ -397,7 +399,17 @@ static IOAccelResource2 *sharedLookup(void *shared, UInt32 id, void *task, UInt6
     const UInt8 *me = (const UInt8 *)r;
     const void *mem = *(void * const *)(me + 0x88);
     if (!mem) mem = *(void * const *)(me + 0x80);
-    if (va) *va = irisxeFindMemoryVA((IOAccelTask *)task, mem, len);
+    UInt64 l = 0;
+    UInt64 v = irisxeFindMemoryVA((IOAccelTask *)task, mem, &l);
+    // v0.69.9: make sure every page of the buffer is in the process's GPU page tables. Our memory maps are only
+    // wired + written into the page tables when a Metal command buffer uses them (mapForGPU); the VA driver's data
+    // buffers (the bitstream, motion vectors, ...) never go through Metal, so the decoder read our zero scratch page
+    // instead of most of the video data: the first macroblock row right, then prediction without any detail.
+    if (v && l && sVideoAccel) {
+        if (irisxeMapForGPU(sVideoAccel, (IOAccelTask *)task, v, l) < 0) sVMapFail++; else sVMapOk++;
+    }
+    if (va) *va = v;
+    if (len) *len = l;
     return (IOAccelResource2 *)r;
 }
 // resolve one patch-list resource id: GPU address (+ pitch for picture buffers)
@@ -523,9 +535,9 @@ static void videoPublish() {
     char t[2000];
     snprintf(t, sizeof(t), "stage %d%s | jobs run %u (GPU %llu us average), failed %u, timeouts %u | not run: %u (unresolved "
              "patch addresses %u, unknown codec tokens %u) | fences passed %u | streams of other contexts %u | "
-             "compression bits cleared %u | tiled shadows %u, frames de-tiled %u (last %u us) | row stores moved to memory %u | self-test: %s",
+             "compression bits cleared %u | tiled shadows %u, frames de-tiled %u (last %u us) | row stores moved to memory %u | data buffers mapped %u (failed %u) | self-test: %s",
              sStage, sDecodeOff ? " (OFF after 3 GPU timeouts)" : "", sVRun, sVRun ? sVGpuUs / sVRun : 0ULL, sVFail, sVHangs,
-             sVNoRun, sVBadPatch, sVUnknownTok, sVFences, sVOtherCtx, sVAttrFix, sShadowed, sDetiled, sDetileUs, sVRowFixed, sVSelf);
+             sVNoRun, sVBadPatch, sVUnknownTok, sVFences, sVOtherCtx, sVAttrFix, sShadowed, sDetiled, sDetileUs, sVRowFixed, sVMapOk, sVMapFail, sVSelf);
     sVideoAccel->setProperty("IrisXe-VideoDecode", t);
 }
 int IrisXeVideoStage() { return sStage; }
