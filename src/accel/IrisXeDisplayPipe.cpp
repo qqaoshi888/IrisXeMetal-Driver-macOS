@@ -218,8 +218,53 @@ IRISXE_SLOT_RET IrisXeDisplayPipe::newDisplayPipeTransaction() {
     return IOAccelDisplayPipe::newDisplayPipeTransaction();
 }
 
+// v0.70.1: full-screen video in QuickTime (hardware-decoded H.264) showed only a black screen with the loading bar,
+// while WindowServer sent ~2 transactions a second: it hands the video to the display pipe as its OWN layer (direct
+// to display, as a real Intel Mac scans it out on a hardware plane) and we only ever show plane 0 layer 0. We
+// cannot scan out a second layer, so a transaction with anything besides one BGRA image in plane 0 layer 0 is
+// refused here: WindowServer then composites the video into the screen image itself, as it does in a window.
+// Boot-arg -irisxepipelayers: accept them again (the v0.70.0 behaviour, for comparison). IrisXe-PipeLayers counts.
+static uint32_t sLayerTx, sLayerRefused, sLayerRun;   // sLayerRun: refusals in a row
+static bool sLayerGaveUp;                              // 300 in a row: WindowServer does not fall back - accept again
+static char sLayerLast[200] = "none seen";
+static bool layersAllowed() {
+    static int a = -1;
+    if (a < 0) a = PE_parse_boot_argn("-irisxepipelayers", nullptr, 0) ? 1 : 0;
+    return a == 1;
+}
+static bool layersExtra(IOAccelDisplayPipeTransaction2 *tx, char *desc, size_t len) {
+    bool extra = false;
+    size_t o = 0;
+    desc[0] = 0;
+    for (unsigned p = 0; p < 4; p++) for (unsigned l = 0; l < 4; l++) {
+        IOSurface *s = tx->getPlaneIOSurface(p, l);
+        if (!s) continue;
+        uint32_t f = s->getPixelFormat();
+        bool normal = p == 0 && l == 0 && f == kXeBGRA;
+        if (!normal) extra = true;
+        if (o + 48 < len)
+            o += (size_t)snprintf(desc + o, len - o, "%s[%u,%u] %llux%llu '%c%c%c%c'", o ? " " : "", p, l,
+                                  s->getWidth(), s->getHeight(), (char)(f >> 24), (char)(f >> 16), (char)(f >> 8), (char)f);
+    }
+    return extra;
+}
 IRISXE_SLOT_RET IrisXeDisplayPipe::validateTransaction(IOAccelDisplayPipeTransaction2 *tx) {
     if (++xeValidate <= 3) IOLog("IrisXeAccel: display pipe: validate #%u\n", xeValidate);
+    char d[200];
+    if (tx && layersExtra(tx, d, sizeof(d))) {
+        sLayerTx++;
+        bool refuse = !layersAllowed() && !sLayerGaveUp;
+        if (refuse) { sLayerRefused++; if (++sLayerRun >= 300) { sLayerGaveUp = true; IOLog("IrisXeAccel: display pipe: WindowServer kept sending layers - accepting them again\n"); } }
+        if (strncmp(d, sLayerLast, sizeof(sLayerLast))) {
+            strlcpy(sLayerLast, d, sizeof(sLayerLast));
+            IOLog("IrisXeAccel: display pipe: layers %s -> %s\n", d, refuse ? "refused (WindowServer composites)" : "accepted");
+        }
+        char t[300];
+        snprintf(t, sizeof(t), "%u transactions with more than one BGRA image, %u refused%s | last: %s", sLayerTx, sLayerRefused,
+                 sLayerGaveUp ? " (gave up: WindowServer did not fall back)" : "", sLayerLast);
+        setProperty("IrisXe-PipeLayers", t);
+        if (refuse) return kIOReturnUnsupported;
+    } else sLayerRun = 0;
     return 0;   // like Apple's base class; transactions without an image (gamma only) are fine too
 }
 

@@ -1,5 +1,5 @@
 #!/bin/bash
-# IrisXe v0.70.0 hardware video decoding test (H.264 on Tiger Lake's video engine VCS0).
+# IrisXe v0.70.1 hardware video decoding test (H.264 on Tiger Lake's video engine VCS0).
 # Apple's Ice Lake video driver is allowed to use our decoder for ONE boot (the switch erases itself at the start of
 # that boot, so the boot after it is normal again). On that boot this script goes through the stages live - no more
 # restarts:
@@ -8,15 +8,15 @@
 #   stage C  sudo sysctl debug.irisxe_video=3   real decoding, no recording (speed)
 # Any GPU timeout resets the video engine only (the desktop keeps running); after 3 timeouts decoding switches itself
 # off for the rest of the boot and apps decode in software again.
-#   (v0.70.0: decoding is on at every boot; "prepare" is no longer needed)
+#   (v0.70.1: decoding is on at every boot; "prepare" is no longer needed)
 #   sudo bash irisxe-videodecode.sh           after that restart: run the stages, collect everything in a zip
 cd "$(dirname "$0")" || exit 1
 if [ "$(id -u)" != 0 ]; then echo "Run with sudo: sudo bash irisxe-videodecode.sh $1"; exit 1; fi
 if [ "$1" = prepare ]; then
-    echo "v0.70.0: hardware video decoding is on at every boot - no 'prepare' needed. Just run: sudo bash irisxe-videodecode.sh"
+    echo "v0.70.1: hardware video decoding is on at every boot - no 'prepare' needed. Just run: sudo bash irisxe-videodecode.sh"
     exit 0
 fi
-# v0.70.0: sudo bash irisxe-videodecode.sh compare [movie.mp4]   (after the normal run)
+# v0.70.1: sudo bash irisxe-videodecode.sh compare [movie.mp4]   (after the normal run)
 #   decodes the same frames with the software and the hardware decoder and compares them picture by picture:
 #   640x480 Main, 1920x1080 Main, 1920x1080 High + B-frames, and the first 60 frames of the movie if you name one.
 if [ "$1" = compare ]; then
@@ -37,7 +37,7 @@ if [ "$1" = compare ]; then
     exit 0
 fi
 if ! sysctl -n debug.irisxe_video > /dev/null 2>&1; then
-    echo "IrisXeAccel is older than v0.70.0: run bash install-all.sh from this release, allow it in Privacy & Security, restart, run this again."
+    echo "IrisXeAccel is older than v0.70.1: run bash install-all.sh from this release, allow it in Privacy & Security, restart, run this again."
     exit 1
 fi
 U=$(stat -f %Su /dev/console)
