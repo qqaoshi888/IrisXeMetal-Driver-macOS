@@ -223,13 +223,15 @@ IRISXE_SLOT_RET IrisXeDisplayPipe::newDisplayPipeTransaction() {
 // to display, as a real Intel Mac scans it out on a hardware plane) and we only ever show plane 0 layer 0. We
 // cannot scan out a second layer, so a transaction with an image anywhere besides plane 0 layer 0 is
 // refused here: WindowServer then composites the video into the screen image itself, as it does in a window.
-// Boot-arg -irisxepipelayers: accept them again (the v0.70.0 behaviour, for comparison). IrisXe-PipeLayers counts.
+// v0.70.3: refusing hung the boot at the Apple logo in v0.70.1 AND v0.70.2 (WindowServer does not fall back while
+// macOS starts), so layers are ACCEPTED again by default (the v0.70.0 behaviour) and only counted/described in
+// IrisXe-PipeLayers. Boot-arg -irisxepiperefuse: the refusal test (never as default).
 static uint32_t sLayerTx, sLayerRefused, sLayerRun;   // sLayerRun: refusals in a row
 static bool sLayerGaveUp;                              // 300 in a row: WindowServer does not fall back - accept again
 static char sLayerLast[200] = "none seen";
 static bool layersAllowed() {
     static int a = -1;
-    if (a < 0) a = PE_parse_boot_argn("-irisxepipelayers", nullptr, 0) ? 1 : 0;
+    if (a < 0) a = PE_parse_boot_argn("-irisxepiperefuse", nullptr, 0) ? 0 : 1;
     return a == 1;
 }
 static bool layersExtra(IOAccelDisplayPipeTransaction2 *tx, char *desc, size_t len) {

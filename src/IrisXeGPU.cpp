@@ -563,6 +563,8 @@ IOReturn IrisXeProbe::gpuBringUpGated() {
         WR(RENDER_COPY_ENABLE, (1u << 16) | 1u);             // RCS + BCS user interrupt
         WR(BCS_RSVD_MASK, ~(1u << 16));                      // unmask BCS0
         if (rcsOn) WR(RCS0_RSVD_MASK, ~(1u << 16));          // unmask RCS0
+        WR(0x190034, 1u << 16);                              // v0.70.5: GEN11_VCS_VECS_INTR_ENABLE: VCS user interrupt
+        WR(0x1900a8, ~(1u << 16));                           //   GEN11_VCS0_VCS1_INTR_MASK: unmask VCS0 only
         if (!gpuIrqStorm) WR(GFX_MSTR_IRQ, MASTER_IRQ);
     }
 
@@ -986,6 +988,8 @@ void IrisXeProbe::gpuCheckDone(bool viaIRQ) {
     gpuStatus(nullptr);
 }
 
+// v0.70.5: video engine (VCS0) user interrupts - a decode job's end wakes its waiter instead of a 2 ms CPU spin
+static volatile UInt32 sVcsIrqs;
 bool IrisXeProbe::gpuIrqFilter(OSObject *owner, IOFilterInterruptEventSource *) {
     IrisXeProbe *self = (IrisXeProbe *)owner;
     volatile UInt8 *gpuMMIO = self->gpuMMIO;
@@ -1005,6 +1009,7 @@ bool IrisXeProbe::gpuIrqFilter(OSObject *owner, IOFilterInterruptEventSource *) 
             WR(INTR_IDENTITY(b), id);
             UInt32 cls = (id >> 16) & 7;
             if ((cls == 3 || cls == 0) && (id & 1)) user = true;   // copy or render user interrupt
+            if (cls == 1 && (id & 1)) { sVcsIrqs++; user = true; }  // v0.70.5: video decode (VCS0) user interrupt
         }
         WR(GT_INTR_DW(b), dw);
     }
@@ -1020,6 +1025,7 @@ bool IrisXeProbe::gpuIrqFilter(OSObject *owner, IOFilterInterruptEventSource *) 
 
 void IrisXeProbe::gpuIrqHandler(OSObject *owner, IOInterruptEventSource *, int) {
     IrisXeProbe *self = (IrisXeProbe *)owner;
+    self->gpuWakeWaiters();                                // v0.70.5: a video job may have ended (VCS0 has no gpuBusy)
     self->gpuCheckDone(true);
 }
 
