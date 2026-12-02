@@ -218,58 +218,13 @@ IRISXE_SLOT_RET IrisXeDisplayPipe::newDisplayPipeTransaction() {
     return IOAccelDisplayPipe::newDisplayPipeTransaction();
 }
 
-// v0.70.1: full-screen video in QuickTime (hardware-decoded H.264) showed only a black screen with the loading bar,
-// while WindowServer sent ~2 transactions a second: it hands the video to the display pipe as its OWN layer (direct
-// to display, as a real Intel Mac scans it out on a hardware plane) and we only ever show plane 0 layer 0. We
-// cannot scan out a second layer, so a transaction with an image anywhere besides plane 0 layer 0 is
-// refused here: WindowServer then composites the video into the screen image itself, as it does in a window.
-// v0.70.3: refusing hung the boot at the Apple logo in v0.70.1 AND v0.70.2 (WindowServer does not fall back while
-// macOS starts), so layers are ACCEPTED again by default (the v0.70.0 behaviour) and only counted/described in
-// IrisXe-PipeLayers. Boot-arg -irisxepiperefuse: the refusal test (never as default).
-static uint32_t sLayerTx, sLayerRefused, sLayerRun;   // sLayerRun: refusals in a row
-static bool sLayerGaveUp;                              // 300 in a row: WindowServer does not fall back - accept again
-static char sLayerLast[200] = "none seen";
-static bool layersAllowed() {
-    static int a = -1;
-    if (a < 0) a = PE_parse_boot_argn("-irisxepiperefuse", nullptr, 0) ? 0 : 1;
-    return a == 1;
-}
-static bool layersExtra(IOAccelDisplayPipeTransaction2 *tx, char *desc, size_t len) {
-    bool extra = false;
-    size_t o = 0;
-    desc[0] = 0;
-    for (unsigned p = 0; p < 4; p++) for (unsigned l = 0; l < 4; l++) {
-        IOSurface *s = tx->getPlaneIOSurface(p, l);
-        if (!s) continue;
-        uint32_t f = s->getPixelFormat();
-        // v0.70.2: only a SECOND image counts. v0.70.1 also refused a single image in another format (the boot
-        // screen WindowServer shows while macOS starts is not 'BGRA'): the boot stopped at the Apple logo.
-        bool normal = p == 0 && l == 0;
-        if (!normal) extra = true;
-        if (o + 48 < len)
-            o += (size_t)snprintf(desc + o, len - o, "%s[%u,%u] %llux%llu '%c%c%c%c'", o ? " " : "", p, l,
-                                  s->getWidth(), s->getHeight(), (char)(f >> 24), (char)(f >> 16), (char)(f >> 8), (char)f);
-    }
-    return extra;
-}
+// v0.70.6: back to exactly the v0.70.0 validateTransaction. v0.70.1-v0.70.5 looked at every image of every transaction
+// here (getPlaneIOSurface for planes/layers 0-3, setProperty) and ALL of them stopped the boot at the Apple logo - not
+// only the builds that refused layers - so the looking itself is the suspect. Full-screen video is solved later
+// another way (tested with a boot-arg first, never by default).
 IRISXE_SLOT_RET IrisXeDisplayPipe::validateTransaction(IOAccelDisplayPipeTransaction2 *tx) {
     if (++xeValidate <= 3) IOLog("IrisXeAccel: display pipe: validate #%u\n", xeValidate);
-    char d[200];
-    if (tx && layersExtra(tx, d, sizeof(d))) {
-        sLayerTx++;
-        bool refuse = !layersAllowed() && !sLayerGaveUp;
-        if (refuse) { sLayerRefused++; if (++sLayerRun >= 300) { sLayerGaveUp = true; IOLog("IrisXeAccel: display pipe: WindowServer kept sending layers - accepting them again\n"); } }
-        if (strncmp(d, sLayerLast, sizeof(sLayerLast))) {
-            strlcpy(sLayerLast, d, sizeof(sLayerLast));
-            IOLog("IrisXeAccel: display pipe: layers %s -> %s\n", d, refuse ? "refused (WindowServer composites)" : "accepted");
-        }
-        char t[300];
-        snprintf(t, sizeof(t), "%u transactions with a second image (layer), %u refused%s | last: %s", sLayerTx, sLayerRefused,
-                 sLayerGaveUp ? " (gave up: WindowServer did not fall back)" : "", sLayerLast);
-        setProperty("IrisXe-PipeLayers", t);
-        if (refuse) return kIOReturnUnsupported;
-    } else sLayerRun = 0;
-    return 0;   // like Apple's base class; transactions without an image (gamma only) are fine too
+    return 0;   // like Apple's base class
 }
 
 IRISXE_SLOT_RET IrisXeDisplayPipe::submitTransaction(IOAccelDisplayPipeTransaction2 *tx) {

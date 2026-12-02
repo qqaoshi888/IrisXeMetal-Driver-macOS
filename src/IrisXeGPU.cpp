@@ -563,8 +563,10 @@ IOReturn IrisXeProbe::gpuBringUpGated() {
         WR(RENDER_COPY_ENABLE, (1u << 16) | 1u);             // RCS + BCS user interrupt
         WR(BCS_RSVD_MASK, ~(1u << 16));                      // unmask BCS0
         if (rcsOn) WR(RCS0_RSVD_MASK, ~(1u << 16));          // unmask RCS0
-        WR(0x190034, 1u << 16);                              // v0.70.5: GEN11_VCS_VECS_INTR_ENABLE: VCS user interrupt
-        WR(0x1900a8, ~(1u << 16));                           //   GEN11_VCS0_VCS1_INTR_MASK: unmask VCS0 only
+        if (PE_parse_boot_argn("-irisxevcsirq", nullptr, 0)) {   // v0.70.6: only with this boot-arg (test first)
+            WR(0x190034, 1u << 16);                          // v0.70.5: GEN11_VCS_VECS_INTR_ENABLE: VCS user interrupt
+            WR(0x1900a8, ~(1u << 16));                       //   GEN11_VCS0_VCS1_INTR_MASK: unmask VCS0 only
+        }
         if (!gpuIrqStorm) WR(GFX_MSTR_IRQ, MASTER_IRQ);
     }
 
