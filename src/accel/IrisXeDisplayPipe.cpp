@@ -221,7 +221,7 @@ IRISXE_SLOT_RET IrisXeDisplayPipe::newDisplayPipeTransaction() {
 // v0.70.1: full-screen video in QuickTime (hardware-decoded H.264) showed only a black screen with the loading bar,
 // while WindowServer sent ~2 transactions a second: it hands the video to the display pipe as its OWN layer (direct
 // to display, as a real Intel Mac scans it out on a hardware plane) and we only ever show plane 0 layer 0. We
-// cannot scan out a second layer, so a transaction with anything besides one BGRA image in plane 0 layer 0 is
+// cannot scan out a second layer, so a transaction with an image anywhere besides plane 0 layer 0 is
 // refused here: WindowServer then composites the video into the screen image itself, as it does in a window.
 // Boot-arg -irisxepipelayers: accept them again (the v0.70.0 behaviour, for comparison). IrisXe-PipeLayers counts.
 static uint32_t sLayerTx, sLayerRefused, sLayerRun;   // sLayerRun: refusals in a row
@@ -240,7 +240,9 @@ static bool layersExtra(IOAccelDisplayPipeTransaction2 *tx, char *desc, size_t l
         IOSurface *s = tx->getPlaneIOSurface(p, l);
         if (!s) continue;
         uint32_t f = s->getPixelFormat();
-        bool normal = p == 0 && l == 0 && f == kXeBGRA;
+        // v0.70.2: only a SECOND image counts. v0.70.1 also refused a single image in another format (the boot
+        // screen WindowServer shows while macOS starts is not 'BGRA'): the boot stopped at the Apple logo.
+        bool normal = p == 0 && l == 0;
         if (!normal) extra = true;
         if (o + 48 < len)
             o += (size_t)snprintf(desc + o, len - o, "%s[%u,%u] %llux%llu '%c%c%c%c'", o ? " " : "", p, l,
@@ -260,7 +262,7 @@ IRISXE_SLOT_RET IrisXeDisplayPipe::validateTransaction(IOAccelDisplayPipeTransac
             IOLog("IrisXeAccel: display pipe: layers %s -> %s\n", d, refuse ? "refused (WindowServer composites)" : "accepted");
         }
         char t[300];
-        snprintf(t, sizeof(t), "%u transactions with more than one BGRA image, %u refused%s | last: %s", sLayerTx, sLayerRefused,
+        snprintf(t, sizeof(t), "%u transactions with a second image (layer), %u refused%s | last: %s", sLayerTx, sLayerRefused,
                  sLayerGaveUp ? " (gave up: WindowServer did not fall back)" : "", sLayerLast);
         setProperty("IrisXe-PipeLayers", t);
         if (refuse) return kIOReturnUnsupported;
