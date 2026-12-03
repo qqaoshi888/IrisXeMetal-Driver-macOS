@@ -6,6 +6,10 @@
 //       Clips made here: A 640x480 Main, B 1920x1080 Main, C 1920x1080 High with B-frames (what most movies use);
 //       D: the first 60 frames of [movie] (any H.264 .mp4 / .mov). Frames 0, 1, 10 and 40 of each are saved as PNG
 //       pictures (software and hardware side by side) in [dir] (default: the current folder).
+//   ./irisxe-vtdecode --choice [movie]         v0.70.7: which decoder does VideoToolbox pick when hardware is only
+//       ALLOWED (what QuickTime does) instead of required? Also the GPU ids: Metal devices, the display's GPU, the
+//       hardware decoder's GPU; then sessions with "prefer the display's GPU"; then AVPlayer plays [movie] for 4 s
+//       (QuickTime's own path) and our driver's job counter shows whether the hardware decoder was used.
 // Never waits forever: decoding runs on a second thread with a time limit.
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
@@ -13,6 +17,8 @@
 #import <AVFoundation/AVFoundation.h>
 #import <ImageIO/ImageIO.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
 #include <stdatomic.h>
 
 // v0.68.3: VideoToolbox's decoder list (exported, not in the public headers)
@@ -240,7 +246,7 @@ static BOOL loadMovie(NSString *path) {
     return gFormat && gSamples.count;
 }
 static int compareMain(int argc, char **argv) {
-    NSString *movie = argc > 2 ? @(argv[2]) : nil, *dir = argc > 3 ? @(argv[3]) : @".";
+    NSString *movie = argc > 2 && argv[2][0] ? @(argv[2]) : nil, *dir = argc > 3 ? @(argv[3]) : @".";
     gPics[0] = [NSMutableDictionary dictionary]; gPics[1] = [NSMutableDictionary dictionary];
     printf("irisxe-vtdecode --compare: software vs hardware decoding, picture by picture\n");
     if (makeClip(640, 480, NO))   compareCase("A 640x480 Main", @"A-640-main", dir);
@@ -252,9 +258,99 @@ static int compareMain(int argc, char **argv) {
     _exit(0);
 }
 
+// ---------------------------------------------------------------- v0.70.7: --choice
+static void noteCB(void *ref, void *src, OSStatus st, VTDecodeInfoFlags f, CVImageBufferRef img, CMTime pts, CMTime dur) {
+    if (st == noErr && img) atomic_fetch_add(&gPictures, 1);
+}
+static void tryChoice(const char *what, NSDictionary *spec) {
+    NSDictionary *out = @{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) };
+    VTDecompressionOutputCallbackRecord cb = { noteCB, NULL };
+    VTDecompressionSessionRef ds = NULL;
+    OSStatus s = VTDecompressionSessionCreate(NULL, gFormat, (__bridge CFDictionaryRef)spec, (__bridge CFDictionaryRef)out, &cb, &ds);
+    if (s != noErr) { printf("    %-44s session refused (%d)\n", what, (int)s); return; }
+    CFBooleanRef hw = NULL; CFNumberRef gid = NULL;
+    VTSessionCopyProperty(ds, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, NULL, &hw);
+    VTSessionCopyProperty(ds, kVTDecompressionPropertyKey_UsingGPURegistryID, NULL, &gid);
+    atomic_store(&gPictures, 0);
+    int n = 0;
+    for (id o in gSamples) { if (n++ >= 10) break; VTDecodeInfoFlags info = 0;
+        if (VTDecompressionSessionDecodeFrame(ds, (__bridge CMSampleBufferRef)o, 0, NULL, &info) != noErr) break; }
+    VTDecompressionSessionWaitForAsynchronousFrames(ds);
+    printf("    %-44s %s decoder, GPU id %s, %d pictures\n", what, hw == kCFBooleanTrue ? "HARDWARE" : "software",
+           gid ? [[(__bridge NSNumber *)gid description] UTF8String] : "-", atomic_load(&gPictures));
+    if (hw) CFRelease(hw);
+    if (gid) CFRelease(gid);
+    VTDecompressionSessionInvalidate(ds); CFRelease(ds);
+}
+static void choiceCase(const char *label, uint64_t displayGPU) {
+    CMVideoDimensions dm = CMVideoFormatDescriptionGetDimensions(gFormat);
+    printf("== %s (%dx%d)\n", label, dm.width, dm.height);
+    tryChoice("1 no options (like most apps):", @{});
+    tryChoice("2 hardware allowed (explicit):", @{ (id)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES });
+    if (displayGPU) {
+        tryChoice("3 prefer the display's GPU:", @{ (id)kVTVideoDecoderSpecification_PreferredDecoderGPURegistryID: @(displayGPU) });
+        tryChoice("4 require the display's GPU:", @{ (id)kVTVideoDecoderSpecification_RequiredDecoderGPURegistryID: @(displayGPU) });
+    }
+    tryChoice("5 hardware required:", @{ (id)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES });
+}
+static long jobsRun(void) {
+    FILE *f = popen("ioreg -l -w0 | grep -o '\"IrisXe-VideoDecode\" = \"[^\"]*\"' | head -1 | sed -E 's/.*jobs run ([0-9]+).*/\\1/'", "r");
+    long v = -1; if (f) { if (fscanf(f, "%ld", &v) != 1) v = -1; pclose(f); }
+    return v;
+}
+static int choiceMain(int argc, char **argv) {
+    NSString *movie = argc > 2 && argv[2][0] ? @(argv[2]) : nil;
+    printf("irisxe-vtdecode --choice: which decoder VideoToolbox picks\n== GPUs\n");
+    for (id<MTLDevice> d in MTLCopyAllDevices())
+        printf("    Metal device: %s, registry id %llu (0x%llx)%s%s\n", d.name.UTF8String, d.registryID, d.registryID,
+               d.isLowPower ? ", low power" : "", d.isHeadless ? ", headless" : "");
+    id<MTLDevice> disp = CGDirectDisplayCopyCurrentMetalDevice(CGMainDisplayID());
+    uint64_t displayGPU = disp ? disp.registryID : 0;
+    printf("    the main display's Metal device: %s, registry id %llu (0x%llx)\n", disp ? disp.name.UTF8String : "NONE", displayGPU, displayGPU);
+    CFArrayRef list = NULL;
+    if (VTCopyVideoDecoderList(NULL, &list) == noErr && list) {
+        for (CFIndex i = 0; i < CFArrayGetCount(list); i++) {
+            NSDictionary *d = (__bridge NSDictionary *)CFArrayGetValueAtIndex(list, i);
+            if ([d[(id)kVTVideoDecoderList_CodecType] unsignedIntValue] != 'avc1') continue;
+            NSNumber *g = d[(id)kVTVideoDecoderList_GPURegistryID];
+            printf("    H.264 decoder %s: hardware %s, GPU id %s%s\n", [[d[(id)kVTVideoDecoderList_DecoderID] description] UTF8String],
+                   [[d[(id)kVTVideoDecoderList_IsHardwareAccelerated] description] UTF8String] ?: "-", g ? g.description.UTF8String : "-",
+                   g && displayGPU ? (g.unsignedLongLongValue == displayGPU ? "  (= the display's GPU)" : "  (NOT the display's GPU)") : "");
+        }
+        CFRelease(list);
+    }
+    if (makeClip(640, 480, NO)) choiceCase("A 640x480 Main", displayGPU);
+    if (makeClip(1920, 1080, YES)) choiceCase("C 1920x1080 High", displayGPU);
+    if (movie && loadMovie(movie)) {
+        choiceCase("D movie", displayGPU);
+        // QuickTime's own path: AVPlayer + a video output, 4 seconds
+        long j0 = jobsRun();
+        AVPlayerItem *it = [AVPlayerItem playerItemWithURL:[NSURL fileURLWithPath:movie]];
+        AVPlayerItemVideoOutput *vo = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:
+            @{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) }];
+        [it addOutput:vo];
+        AVPlayer *pl = [AVPlayer playerWithPlayerItem:it];
+        pl.muted = YES;
+        [pl play];
+        int got = 0;
+        for (int i = 0; i < 80; i++) {
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+            CMTime t = [vo itemTimeForHostTime:CACurrentMediaTime()];
+            if ([vo hasNewPixelBufferForItemTime:t]) { CVPixelBufferRef pb = [vo copyPixelBufferForItemTime:t itemTimeForDisplay:NULL]; if (pb) { got++; CVPixelBufferRelease(pb); } }
+        }
+        [pl pause];
+        long j1 = jobsRun();
+        printf("== AVPlayer (QuickTime's way) played the movie 4 s: %d pictures; our hardware jobs %ld -> %ld: %s\n", got, j0, j1,
+               j0 >= 0 && j1 > j0 ? "HARDWARE decoder used" : "hardware decoder NOT used (software)");
+    }
+    fflush(stdout);
+    _exit(0);
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc > 1 && !strcmp(argv[1], "--compare")) return compareMain(argc, argv);
+        if (argc > 1 && !strcmp(argv[1], "--choice")) return choiceMain(argc, argv);
         int limit = argc > 1 ? atoi(argv[1]) : 20;
         if (limit < 3) limit = 3;
         printf("irisxe-vtdecode: VTIsHardwareDecodeSupported(H.264) = %d, (HEVC) = %d\n",
