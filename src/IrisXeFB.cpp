@@ -221,6 +221,9 @@ int IrisXeFB::auxNativeWrite(UInt32 addr, const UInt8 *buf, int len) {
 // rate-select index 6 (4.32 Gbps), 2 lanes, enhanced framing, swing/pre-emph 0.
 // Mirrors Linux intel_dp_link_training.c (clock recovery, then channel EQ).
 #define DP_TP_CTL_A_REG     0x60540
+#ifndef DDI_BUF_CTL_A_R
+#define DDI_BUF_CTL_A_R      0x64000
+#endif
 #define DP_TP_STATUS_A_REG  0x60544
 #define TP_MASK             (7u << 8)
 #define TP_PAT1             (0u << 8)
@@ -228,25 +231,50 @@ int IrisXeFB::auxNativeWrite(UInt32 addr, const UInt8 *buf, int len) {
 #define TP_IDLE             (2u << 8)
 #define TP_NORMAL           (3u << 8)
 
+// v0.70.8: read once at boot, while the firmware's link is still up (before we ever retrain).
+void IrisXeFB::readFirmwareLink() {
+    if (fwLinkRead) return;
+    UInt8 bw = 0, lc = 0, rs = 0;
+    bool okBw = auxNativeRead(0x100, &bw, 1) == 1, okLc = auxNativeRead(0x101, &lc, 1) == 1, okRs = auxNativeRead(0x115, &rs, 1) == 1;
+    UInt8 lanes = lc & 0x1F;
+    bool bwValid = bw == 0x00 || bw == 0x06 || bw == 0x0A || bw == 0x14 || bw == 0x1E;
+    char rep[200];
+    if (okBw && okLc && bwValid && (lanes == 1 || lanes == 2 || lanes == 4) && (bw != 0 || (okRs && rs < 8))) {
+        fwLinkBw = bw; fwRateSel = bw ? 0 : rs; fwLanes = lanes; fwEnhanced = (lc & 0x80) != 0;
+        fwLinkRead = true;
+        snprintf(rep, sizeof(rep), "from firmware: %s 0x%02x, %u lanes, enhanced framing %s | DDI_BUF_CTL width %u lanes",
+                 bw ? "link rate code" : "rate-select index", bw ? bw : rs, lanes, fwEnhanced ? "on" : "off",
+                 ((readReg(DDI_BUF_CTL_A_R) >> 1) & 7) + 1);
+    } else {
+        snprintf(rep, sizeof(rep), "DPCD read failed or odd (0x100=%02x 0x101=%02x 0x115=%02x) - using rate-select 6, 2 lanes",
+                 bw, lc, rs);
+    }
+    setProperty("IrisXe-LinkConfig", rep);
+}
+
 bool IrisXeFB::trainLink(char *report, size_t reportLen, bool finish) {
     UInt8 v;
     UInt8 st[6];
     UInt32 tp = readReg(DP_TP_CTL_A_REG);
+    // v0.70.8: lanes in use -> the status bits that must be set (2 lanes per status byte, 4 bits each)
+    const UInt8 n = fwLanes;
+    const UInt8 crMask0 = n >= 2 ? 0x11 : 0x01, crMask1 = n == 4 ? 0x11 : 0x00;
+    const UInt8 eqMask0 = n >= 2 ? 0x77 : 0x07, eqMask1 = n == 4 ? 0x77 : 0x00;
 
-    // 1. sink: link config (rate via rate-select, lanes + enhanced framing)
-    v = 0x00; auxNativeWrite(0x100, &v, 1);
-    v = 0x06; auxNativeWrite(0x115, &v, 1);
-    v = 0x82; auxNativeWrite(0x101, &v, 1);
+    // 1. sink: link config (the firmware's rate: link-rate code or eDP rate-select; lanes + enhanced framing)
+    v = fwLinkBw; auxNativeWrite(0x100, &v, 1);
+    if (!fwLinkBw) { v = fwRateSel; auxNativeWrite(0x115, &v, 1); }
+    v = (UInt8)(fwLanes | (fwEnhanced ? 0x80 : 0)); auxNativeWrite(0x101, &v, 1);
 
-    // 2. clock recovery: TPS1, scrambling off, swing 0 / pre-emphasis 0
+    // 2. clock recovery: TPS1, scrambling off, swing 0 / pre-emphasis 0 on every lane in use
     writeReg(DP_TP_CTL_A_REG, (tp & ~TP_MASK) | TP_PAT1);
-    UInt8 train[3] = { 0x21, 0x00, 0x00 };          // 0x102..0x104
-    auxNativeWrite(0x102, train, 3);
+    UInt8 train[5] = { 0x21, 0x00, 0x00, 0x00, 0x00 };   // 0x102..0x106
+    auxNativeWrite(0x102, train, 1 + n);
     bool cr = false;
     for (int i = 0; i < 5 && !cr; i++) {
         IODelay(200);
         if (auxNativeRead(0x202, st, 6) == 6)
-            cr = ((st[0] & 0x11) == 0x11);           // CR done, lanes 0 and 1
+            cr = ((st[0] & crMask0) == crMask0) && ((st[1] & crMask1) == crMask1);   // CR done on every lane
     }
     if (!cr) {
         snprintf(report, reportLen, "CR failed st=%02x%02x adj=%02x", st[0], st[1], st[4]);
@@ -262,7 +290,7 @@ bool IrisXeFB::trainLink(char *report, size_t reportLen, bool finish) {
     for (int i = 0; i < 5 && !eq; i++) {
         IODelay(500);
         if (auxNativeRead(0x202, st, 6) == 6)
-            eq = ((st[0] & 0x77) == 0x77) && (st[2] & 0x01);   // CR+EQ+lock, aligned
+            eq = ((st[0] & eqMask0) == eqMask0) && ((st[1] & eqMask1) == eqMask1) && (st[2] & 0x01);   // CR+EQ+lock, aligned
     }
 
     // 4. end training: sink pattern off, source idle (-> normal unless the
@@ -283,7 +311,6 @@ bool IrisXeFB::trainLink(char *report, size_t reportLen, bool finish) {
 // train, then DDI function -> transcoder -> pattern normal.
 #define TRANSCONF_A_R        0x70008
 #define TRANS_DDI_FUNC_A_R   0x60400
-#define DDI_BUF_CTL_A_R      0x64000
 
 bool IrisXeFB::retrainFull(char *report, size_t reportLen) {
     UInt32 transconf = readReg(TRANSCONF_A_R);
@@ -1132,6 +1159,7 @@ bool IrisXeFB::start(IOService *provider) {
         readEDID();
     if (mmio && !PE_parse_boot_argn("-irisxenosnap", nullptr, 0)) {
         snapshotDisplay();
+        readFirmwareLink();     // v0.70.8: the firmware's eDP link settings, reused by every retrain
         saveColor();
         bootRegs = OSDynamicCast(OSDictionary, getProperty("IrisXe-Snapshot"));
         bootPHY  = OSDynamicCast(OSDictionary, getProperty("IrisXe-SnapshotPHY"));

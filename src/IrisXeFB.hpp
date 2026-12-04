@@ -64,6 +64,12 @@ private:
     int    auxNativeWrite(UInt32 addr, const UInt8 *buf, int len);
     bool   trainLink(char *report, size_t reportLen, bool finish = true);
     bool   retrainFull(char *report, size_t reportLen);
+    // v0.70.8 (GitHub issue #1): the eDP link as the FIRMWARE set it at boot (DPCD 0x100 / 0x101 / 0x115), reused
+    // for every retrain. Before this, training always used rate-select 6 + 2 lanes (this Xiaomi's panel), so panels
+    // that run e.g. 4 lanes at HBR2 stayed black after sleep. Defaults = the old fixed values.
+    UInt8  fwLinkBw = 0x00, fwRateSel = 0x06, fwLanes = 2;
+    bool   fwEnhanced = true, fwLinkRead = false;
+    void   readFirmwareLink();
 
     // Stage C: rebuild the whole eDP path after system sleep from the boot snapshot
     OSDictionary *bootRegs = nullptr;
