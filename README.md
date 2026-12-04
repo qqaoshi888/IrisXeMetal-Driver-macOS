@@ -6,7 +6,7 @@ An open-source macOS driver for Intel Tiger Lake Iris Xe graphics (PCI ID `8086:
 
 ## Progress
 
-Rough estimates, updated with each build (v0.70.15):
+Rough estimates, updated with each build (v0.70.16):
 
 ```
 Display (panel, HiDPI, EDID)       ████████████████████ 100%
@@ -62,7 +62,7 @@ flowchart TD
 
 You need: a Tiger Lake laptop with Iris Xe (`8086:9a49`), macOS Sequoia, and OpenCore.
 
-**1. Build.** Upload this source to your GitHub repository. Open **Actions → IrisXe build → Run workflow**, enter the version (for example `0.70.15`) and run it. Download the `IrisXe-<version>` artifact and unzip it.
+**1. Build.** Upload this source to your GitHub repository. Open **Actions → IrisXe build → Run workflow**, enter the version (for example `0.70.16`) and run it. Download the `IrisXe-<version>` artifact and unzip it.
 
 **2. First time only: add IrisXeCore to OpenCore.** In `EFI/OC/config.plist`, under **Kernel → Add**, add an entry:
 
@@ -104,6 +104,7 @@ Useful extras:
 | `-irisxeoff` | Safe mode: all IrisXe kexts do nothing. Add it from OpenCore's boot menu if a build doesn't start |
 | `-irisxenovideo` | Hardware video decoding off: apps decode video on the CPU |
 | `-irisxevcsirq` | Test only: the video engine wakes the decoder with an interrupt instead of a CPU wait loop (less CPU while playing video) |
+| `-irisxenowspipe` | Turns off WindowServer pipelining (v0.70.16: its GPU jobs run back to back; live: `sudo sysctl debug.irisxe_wspipe=0`) |
 | `-irisxecpu` | CPU-drawn desktop (GPU desktop off) |
 | `-irisxedemo` | Show the old GPU test colour bars on the boot screen |
 

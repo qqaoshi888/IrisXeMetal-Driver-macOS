@@ -871,7 +871,13 @@ void IrisXeTraceSet(int on) {
 // draw jobs inside one command buffer no longer wait for each other: each job is handed to the GPU and the next is
 // built while it runs; the command buffer waits once, for its last job (also before any copy / compute command, so
 // those see finished pictures). Before, every job was a full round trip (submit, GPU, notice the end, wake up).
-int gIrisXeWsPipe = 0;
+// v0.70.16: on by default (animation test 4 Dec: genie minimize 21.3 -> 24.9 fps, no line flashes or broken pictures);
+// boot-arg -irisxenowspipe or sudo sysctl debug.irisxe_wspipe=0 turns it off.
+int gIrisXeWsPipe = -1;
+static int wsPipeOn() {
+    if (gIrisXeWsPipe < 0) gIrisXeWsPipe = PE_parse_boot_argn("-irisxenowspipe", nullptr, 0) ? 0 : 1;
+    return gIrisXeWsPipe;
+}
 static UInt32 sWsPipeSeq;
 static UInt64 sWsPipeJobs, sWsPipeWaits, sWsPipeTimeouts;
 UInt64 IrisXeWsPipeStat(int i) { return i == 0 ? sWsPipeJobs : i == 1 ? sWsPipeWaits : sWsPipeTimeouts; }
@@ -1323,7 +1329,7 @@ static IRISXE_SLOT_RET runDraw(IOAccelCommandQueue *q, IrisXeAccelerator *ax, IO
     }
     UInt32 aseq = 0;
     irisxeWorkDrain();                              // v0.68.40: the worker was just switched off: its queue first
-    const bool wsPipe = isWS && !wantAsync && gIrisXeWsPipe == 1 && ax->coreABI() >= 10;   // v0.70.15
+    const bool wsPipe = isWS && !wantAsync && wsPipeOn() == 1 && ax->coreABI() >= 10;   // v0.70.15
     int r = ax->coreDraws((UInt32)space, batch, cnt, 2000, (wantAsync || wsPipe) ? &aseq : nullptr);
     if (aseq && wsPipe) { sWsPipeSeq = aseq; sWsPipeJobs++; }
     else if (aseq) asyncNote(q, ax, list, aseq);

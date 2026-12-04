@@ -1202,6 +1202,12 @@ bool IrisXeFB::start(IOService *provider) {
     setProperty(kIOFBScalerInfoKey, &scaler, sizeof(scaler));
 
     setProperty("IOFBMemorySize", (unsigned long long)fbSize, 64);
+    // v0.70.16 (GitHub issue #4): System Information showed "VRAM Total: 8 MB" - only this framebuffer's own size.
+    // The GPU uses shared system memory, like Apple's own Intel GPUs; their framebuffer driver publishes the shared
+    // amount as "VRAM,totalMB" on the GPU's PCI device (1536 MB on Ice Lake Macs), and System Information then shows
+    // "VRAM (Dynamic, Max)". Display only: it changes no memory limit. Not set when something else (WhateverGreen /
+    // a DeviceProperties entry) already did.
+    if (pci && !pci->getProperty("VRAM,totalMB")) pci->setProperty("VRAM,totalMB", 1536ULL, 32);
     setProperty(kIOFBGammaWidthKey, 8ULL, 32);
     setProperty(kIOFBGammaCountKey, 256ULL, 32);
     setProperty("model", "Intel Iris Xe Graphics (IrisXeFB)");

@@ -1,8 +1,9 @@
 #!/bin/bash
-# IrisXe animation test (v0.70.15). Measures how smooth window animations are and tests the speed fix, in one run.
+# IrisXe animation test (v0.70.16). Measures how smooth window animations are and tests the next speed fix, in one run.
 # It opens a Finder window and minimizes / restores it 6 times by itself (the Dock "genie" animation), twice:
-#   round 1: the current way (each GPU job of WindowServer waits for the one before)
-#   round 2: the fix being tested - WindowServer's GPU jobs run back to back (debug.irisxe_wspipe=1); put back after
+#   round 1: the current default (v0.70.16: WindowServer's GPU jobs run back to back)
+#   round 2: the next fix being tested - the GPU caches are flushed between two draws only when the second draw
+#            needs it (debug.irisxe_flush=1) instead of after every draw; put back afterwards
 # For each round: frames per second, the GPU clock, a timeline of every step of the first 3 cycles (each GPU job,
 # copy, hand-over to the screen, screen refresh), and in round 1 where WindowServer spends its CPU time.
 #     sudo bash irisxe-animtest.sh
@@ -13,7 +14,13 @@ if [ "$(id -u)" != 0 ]; then echo "Run with sudo: sudo bash irisxe-animtest.sh";
 U=$(stat -f %Su /dev/console)
 OUT="irisxe-anim-$(date +%H%M%S)"
 mkdir -p "$OUT"
-PIPE0=$(sysctl -n debug.irisxe_wspipe 2>/dev/null)
+FLUSH0=$(sysctl -n debug.irisxe_flush 2>/dev/null)
+# the batch size and background completion switch on 90 s after boot: measure after that
+UP=$(( $(date +%s) - $(sysctl -n kern.boottime | sed -E 's/^[{] sec = ([0-9]+),.*/\1/') ))
+if [ "$UP" -lt 180 ]; then
+    echo "The Mac started $UP seconds ago. Waiting $((180 - UP)) seconds so the startup work is done..."
+    sleep $((180 - UP))
+fi
 WS=$(pgrep -x WindowServer | head -1)
 
 props() {
@@ -51,23 +58,23 @@ round() {   # $1 = number, $2 = name
 }
 
 { sw_vers; kextstat 2>/dev/null | grep -i irisxe | awk '{print $6, $7}'
-  echo "async $(sysctl -n debug.irisxe_async 2>/dev/null), wspipe at start: $PIPE0, uptime: $(uptime)"
+  echo "async $(sysctl -n debug.irisxe_async 2>/dev/null), batch $(sysctl -n debug.irisxe_batch 2>/dev/null), wspipe $(sysctl -n debug.irisxe_wspipe 2>/dev/null), flush at start: $FLUSH0, uptime: $(uptime)"
   echo "display: $(system_profiler SPDisplaysDataType 2>/dev/null | grep -E 'Resolution|UI Looks' | tr -s ' ' | tr '\n' ' ')"; } > "$OUT/info.txt"
 
-echo "== round 1 of 2: the current way (don't touch anything)..."
-sysctl debug.irisxe_wspipe=0 > /dev/null 2>&1
+echo "== round 1 of 2: the current default (don't touch anything)..."
+sysctl debug.irisxe_flush=0 > /dev/null 2>&1
 if [ -n "$WS" ]; then sample "$WS" 10 1 -mayDie -file "$OUT/windowserver-sample.txt" > /dev/null 2>&1 & fi
 SP=$!
 top -l 4 -s 3 -n 12 -o cpu -stats pid,command,cpu,threads > "$OUT/top.txt" &
 TP=$!
-round 1 "current (wspipe 0)"
+round 1 "current default (flush 0)"
 wait $SP $TP 2>/dev/null
 
-echo "== round 2 of 2: the speed fix (don't touch anything)..."
-sysctl debug.irisxe_wspipe=1 > /dev/null 2>&1
-round 2 "speed fix (wspipe 1)"
-sysctl debug.irisxe_wspipe="${PIPE0:-0}" > /dev/null 2>&1
-echo "wspipe put back to $(sysctl -n debug.irisxe_wspipe 2>/dev/null)" >> "$OUT/info.txt"
+echo "== round 2 of 2: the next speed fix (don't touch anything)..."
+sysctl debug.irisxe_flush=1 > /dev/null 2>&1
+round 2 "next speed fix (flush 1)"
+sysctl debug.irisxe_flush="${FLUSH0:-0}" > /dev/null 2>&1
+echo "flush put back to $(sysctl -n debug.irisxe_flush 2>/dev/null)" >> "$OUT/info.txt"
 
 osa 'tell application "Finder" to close window 1' > /dev/null
 echo

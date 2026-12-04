@@ -381,6 +381,7 @@ SYSCTL_PROC(_debug, OID_AUTO, irisxe_timing, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_
 // v0.70.15: sudo sysctl debug.irisxe_wspipe=0/1 - WindowServer's draw jobs don't wait for each other (IrisXeAccelMachines)
 extern int gIrisXeWsPipe;
 static int sysctlWsPipe SYSCTL_HANDLER_ARGS {
+    if (gIrisXeWsPipe < 0) gIrisXeWsPipe = PE_parse_boot_argn("-irisxenowspipe", nullptr, 0) ? 0 : 1;   // v0.70.16
     int v = gIrisXeWsPipe;
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr) return err;
