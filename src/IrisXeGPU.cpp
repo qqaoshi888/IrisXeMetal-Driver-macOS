@@ -61,6 +61,8 @@ static const UInt32 kTestPS16[] = {   // 9 instructions
 #define TPL_CLR_VB1       123
 #define RELOC_CLEAR(c) do { (c)[TPL_SBA_SURF] += delta; (c)[TPL_SBA_DYN] += delta; (c)[TPL_CLR_VB0] += delta; (c)[TPL_CLR_VB1] += delta; } while (0)
 static bool mtlBatchTrimOK();                 // v0.56.8 (below)
+static bool sLeanOK;                          // v0.70.17 (below)
+static bool mtlLeanTemplateOK();
 static bool sBatchTrim = true;                // v0.56.8: boot-arg -irisxebatchfull: re-send everything (v0.56.7)
 #define RELOC_DRAW(t)  do { (t)[TPL_SBA_SURF] += delta; (t)[TPL_SBA_DYN] += delta; } while (0)
 
@@ -340,6 +342,7 @@ bool IrisXeProbe::gpuStart(IOPCIDevice *pci) {
     if (drwVA && !PE_parse_boot_argn("-irisxenoshadow", nullptr, 0))      // v0.60.1
         for (UInt32 k = 0; k <= XE_BATCH_SLOTS; k++) mtlShadow[k] = (UInt32 *)IOMallocAligned(DRW_PAGES * 4096, 64);
     sBatchTrim = mtlBatchTrimOK() && !PE_parse_boot_argn("-irisxebatchfull", nullptr, 0);   // v0.56.8
+    sLeanOK = mtlLeanTemplateOK();                                                         // v0.70.17
     rcsOn = rcsVA && !PE_parse_boot_argn("-irisxenorcs", nullptr, 0);
     cptWanted = rcsOn && PE_parse_boot_argn("-irisxecompute", nullptr, 0);
 
@@ -1959,6 +1962,30 @@ static void trimRepeat(UInt32 *c) {
     sJobHasTemplate = true;
 }
 
+// v0.70.17: "lean" draws (debug.irisxe_lean in IrisXeAccel). Every draw template has ten PIPE_CONTROLs with a CS
+// stall: the GPU stops and waits for everything before it ten times per draw, so draws never overlap (animation test:
+// ~35 us of GPU time per draw, ~400 draws per frame of the minimize animation).
+//  level 1: in a job's 2nd and later draws, also leave out the four PIPE_CONTROLs around the job-wide setup that
+//           v0.56.8 already leaves out there (PIPELINE_SELECT, L3 config, the default STATE_BASE_ADDRESS, push
+//           constant allocation) - template dwords 0, 7, 16, 44: with their packets gone they guard nothing.
+//  level 2: 1 + the two at the end of every draw (dwords 348 / 354: render target + depth flush, depth stall). The
+//           next draw of the job gets the barrier before it when it reads what was drawn (smart flushing, or the
+//           full barrier with it off), and the job's epilogue flushes everything and stalls at the end.
+// The draw's own STATE_BASE_ADDRESS (slot) and depth-buffer PIPE_CONTROLs stay. Checked against the template at start.
+static UInt64 sLeanTrims;
+static bool mtlLeanTemplateOK() {
+    static const UInt16 at[] = { 0, 7, 16, 44, 348, 354 };
+    for (UInt32 i = 0; i < 6; i++) if ((kDrawCmds[at[i]] >> 16) != 0x7a00 || (kDrawCmds[at[i]] & 0xFF) != 4) return false;
+    return sizeof(kDrawCmds) / 4 == 369 && D_AT_INST <= 348;
+}
+static void leanTrim(UInt32 *t, UInt32 level, bool later) {
+    if (!sLeanOK || !level) return;
+    static const UInt16 early[] = { 0, 7, 16, 44 }, late[] = { 348, 354 };
+    if (later) for (UInt32 k = 0; k < 4; k++) for (UInt32 j = 0; j < 6; j++) t[early[k] + j] = 0;   // MI_NOOP
+    if (level >= 2) for (UInt32 k = 0; k < 2; k++) for (UInt32 j = 0; j < 6; j++) t[late[k] + j] = 0;
+    sLeanTrims++;
+}
+
 // v0.34.0: the depth / stencil buffer packets of a draw (PFX RD) or a clear (RC) template;
 // writes: depth write / stencil write enable
 #define DS_BUFFERS(c, PFX, ds, dwrite, swrite) do {                                                      \
@@ -2205,6 +2232,7 @@ int IrisXeProbe::mtlBuildDraw(const XeDrawDesc *d, volatile UInt32 *base, UInt32
     if (draw) {
         UInt32 *t = sDrawTmpl;
         for (UInt32 i = 0; i < sizeof(kDrawCmds) / 4; i++) t[i] = kDrawCmds[i];
+        leanTrim(t, mtlLean, sJobHasTemplate && sBatchTrim);   // v0.70.17 (before trimRepeat marks the job)
         RELOC_DRAW(t);
         DP(t, 0, RD_RECT_XMAX, d->width - 1);
         DP(t, 0, RD_RECT_YMAX, d->height - 1);
@@ -2525,6 +2553,7 @@ int IrisXeProbe::mtlRunDraw3D(const XeSpaceArgs *a, UInt32 *seqOut) {
         { UInt32 want = (a->tpg >> 8) & 0xFF; if (want >= 1 && want <= XE_BATCH_SLOTS) maxSlots = want; }
         const bool smart = (a->tpg & 2) != 0;               // v0.63.1: debug.irisxe_flush=1
         mtlPSTest = (a->tpg >> 2) & 7;                       // v0.63.2: debug.irisxe_pstest (the test program only)
+        mtlLean = (a->tpg >> 16) & 3;                        // v0.70.17: debug.irisxe_lean
         sWrN = 0; sRdN = 0;
         for (UInt32 slot = 0; i < cnt && slot < maxSlots; slot++) {
             const XeDrawDesc *d = &ds[i];
@@ -2758,6 +2787,7 @@ int IrisXeProbe::mtlJobFinished(UInt32 seq, uint64_t tIn, uint64_t t0_, uint64_t
                 o += snprintf(t + o, sizeof(t) - o, " %s %llu / %llu%s", nm[k], sPh[k] / sPhJobs / 1000, sPhMax[k] / 1000, k + 1 < PH_N ? "," : "");
             if (o < sizeof(t)) o += snprintf(t + o, sizeof(t) - o, " | state copies %s", mtlShadow[0] ? "on" : "off (-irisxenoshadow)");
             if (o < sizeof(t)) o += snprintf(t + o, sizeof(t) - o, " | v0.63.1 flushes between draws: %llu skipped, %llu needed", sFlushSkipped, sFlushDone);
+            if (o < sizeof(t)) o += snprintf(t + o, sizeof(t) - o, " | v0.70.17 lean %u (%s): %llu draws", mtlLean, sLeanOK ? "template ok" : "template differs - off", sLeanTrims);
             if (o < sizeof(t)) snprintf(t + o, sizeof(t) - o, " | v0.68.37 job end seen by spinning: %llu, slept: %llu", sSpinHits, sSpinMiss);
             setProperty("IrisXe-DrawPhases", t);
             for (int k = 0; k < PH_N; k++) sPh[k] = sPhMax[k] = 0;

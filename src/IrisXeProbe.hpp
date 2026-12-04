@@ -179,6 +179,7 @@ public:
     uint64_t mtlAsyncTIn = 0, mtlAsyncT0 = 0, mtlAsyncTSub = 0;
     void    *mtlAsyncDesc = nullptr;                               // a copy of the job's first XeDrawDesc (statistics)
     UInt32   mtlAsyncJobs = 0, mtlAsyncLate = 0;
+    UInt32   mtlLean = 0;                                   // v0.70.17: fewer pipeline stalls between draws (0-2)
     UInt32   mtlPSTest = 0, mtlPSTestDraws = 0;                     // v0.63.2: fill-rate test shaders                    // left running / still running when the next came
     bool     mtlBatchTemplatesOK();
     UInt32   mtlDraws = 0, mtlClears = 0, mtlDrawFails = 0, mtlDbgMode2 = 0;
