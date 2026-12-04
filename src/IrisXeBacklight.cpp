@@ -10,6 +10,7 @@
 #include <libkern/libkern.h>
 #include <string.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <kern/clock.h>
 
 #define LOG(fmt, ...) IOLog("IrisXeBacklight: " fmt "\n", ##__VA_ARGS__)
 
@@ -46,8 +47,8 @@ UInt32 IrisXeBacklight::readProbeMode() {
     OSData *d = OSDynamicCast(OSData, obj);
     OSString *str = OSDynamicCast(OSString, obj);
     const char *c = d && d->getLength() ? (const char *)d->getBytesNoCopy() : str ? str->getCStringNoCopy() : nullptr;
-    if (c && c[0] >= '0' && c[0] <= '2') m = (UInt32)(c[0] - '0');   // "sudo nvram irisxe-probekeys=2" stores text
-    else if (d && d->getLength() >= 1 && c[0] <= 2) m = (UInt32)c[0];
+    if (c && c[0] >= '0' && c[0] <= '3') m = (UInt32)(c[0] - '0');   // "sudo nvram irisxe-probekeys=2" stores text
+    else if (d && d->getLength() >= 1 && c[0] <= 3) m = (UInt32)c[0];
     OSSafeReleaseNULL(obj);
     options->release();
     return m;
@@ -175,9 +176,44 @@ bool IrisXeBacklight::doIntegerSet(OSDictionary *params, const OSSymbol *paramNa
     // "-probe" keys are CoreDisplay reading/testing the panel range, not the
     // user's brightness (v0.10.6 let them drive the PWM, which pinned the
     // backlight near 0). Accept and store them only.
+    // v0.70.9, mode 3. Brightness test (4 Dec): with both probe keys macOS shows the right slider after a restart,
+    // but every slider/key change arrives as "brightness-probe=<new level>" followed by "linear-brightness=<the OLD
+    // linear-brightness-probe value>" (bp=134 l=128, bp=135 l=128, ...), so the panel never changed. Mode 3 takes
+    // the brightness-probe write as the new level, and ignores that stale linear-brightness echo (same old value,
+    // within 300 ms). "linear-brightness-probe" writes (macOS asking for the user level at login) still only store.
+    if (isProbe && probeMode == 3 && paramName->isEqualTo("brightness-probe")) {
+        UInt32 oldLp = level;
+        if (params) {
+            OSDictionary *lp = OSDynamicCast(OSDictionary, params->getObject("linear-brightness-probe"));
+            OSNumber *n = lp ? OSDynamicCast(OSNumber, lp->getObject(gIODisplayValueKey)) : nullptr;
+            if (n) oldLp = n->unsigned32BitValue();
+        }
+        staleLinear = oldLp;
+        bpValue = value;
+        bpTime = mach_absolute_time();
+        level = value;
+        dimmed = false;
+        fb->setBacklightLevel(level, kMaxLevel);
+        publishLevel(params);
+        char note[64];
+        snprintf(note, sizeof(note), "brightness-probe=%u (drives)", value);
+        fb->setProperty("IrisXe-LastBrightnessSet", note);
+        return true;
+    }
+    if (probeMode == 3 && (isLinear || isBrightness) && bpTime && value == staleLinear && value != bpValue) {
+        UInt64 ns; absolutetime_to_nanoseconds(mach_absolute_time() - bpTime, &ns);
+        if (ns < 300000000ULL) {
+            publishLevel(params);                       // keep every key at the new level
+            char note[64];
+            snprintf(note, sizeof(note), "%s=%u ignored (old value)", paramName->getCStringNoCopy(), value);
+            fb->setProperty("IrisXe-LastBrightnessSet", note);
+            return true;
+        }
+    }
+
     if (isProbe) {
         if (params) IODisplay::setParameter(params, paramName, (SInt32)value);
-        if (params && probeMode == 2) {            // v0.68.19: keep both probes equal (our two scales are the same)
+        if (params && probeMode >= 2) {            // v0.68.19: keep both probes equal (our two scales are the same)
             const OSSymbol *other = OSSymbol::withCString(paramName->isEqualTo("brightness-probe")
                                                           ? "linear-brightness-probe" : "brightness-probe");
             if (other) { IODisplay::setParameter(params, other, (SInt32)value); other->release(); }
@@ -203,6 +239,35 @@ bool IrisXeBacklight::doIntegerSet(OSDictionary *params, const OSSymbol *paramNa
     snprintf(note, sizeof(note), "%s=%u", paramName->getCStringNoCopy(), value);
     fb->setProperty("IrisXe-LastBrightnessSet", note);
     return true;
+}
+
+// v0.70.9: all four keys = level, in the dictionary IODisplay passes us AND in the published property
+// (so a read right after a write sees the new value)
+void IrisXeBacklight::publishLevel(OSDictionary *params) {
+    static const char *keys[] = { "brightness", "linear-brightness", "brightness-probe", "linear-brightness-probe" };
+    if (params)
+        for (unsigned i = 0; i < 4; i++) {
+            const OSSymbol *k = OSSymbol::withCString(keys[i]);
+            if (k) { if (params->getObject(k)) IODisplay::setParameter(params, k, (SInt32)level); k->release(); }
+        }
+    if (!display) return;
+    OSObject *prop = display->copyProperty(gIODisplayParametersKey);
+    OSDictionary *cur = OSDynamicCast(OSDictionary, prop);
+    OSDictionary *copy = cur ? OSDictionary::withDictionary(cur) : nullptr;
+    OSSafeReleaseNULL(prop);
+    if (!copy) return;
+    for (unsigned i = 0; i < 4; i++) {
+        const OSSymbol *k = OSSymbol::withCString(keys[i]);
+        if (!k) continue;
+        OSDictionary *one = OSDynamicCast(OSDictionary, copy->getObject(k));
+        if (one) {
+            OSDictionary *c2 = OSDictionary::withDictionary(one);     // don't change the shared inner dictionary
+            if (c2) { copy->setObject(k, c2); IODisplay::setParameter(copy, k, (SInt32)level); c2->release(); }
+        }
+        k->release();
+    }
+    display->setProperty(gIODisplayParametersKey, copy);
+    copy->release();
 }
 
 bool IrisXeBacklight::doDataSet(const OSSymbol *paramName, OSData *) {

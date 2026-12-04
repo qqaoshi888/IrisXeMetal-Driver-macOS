@@ -17,6 +17,10 @@ class IrisXeBacklight : public IODisplayParameterHandler {
     bool       dimmed  = false;
     UInt32     savedLevel = 0;
     UInt32     probeMode  = 0;    // v0.68.19: 0 no probe keys, 1 linear-brightness-probe, 2 both (mirrored)
+                                  // v0.70.9: 3 = 2 + a "brightness-probe" write is the user's new brightness
+    UInt64     bpTime     = 0;    // v0.70.9: when the last brightness-probe write came (mach absolute time)
+    UInt32     bpValue    = 0, staleLinear = 0xFFFFFFFF;
+    void       publishLevel(OSDictionary *params);
     static UInt32 readProbeMode();    // v0.68.18: the value in NVRAM (save only when it changed)
 
 public:

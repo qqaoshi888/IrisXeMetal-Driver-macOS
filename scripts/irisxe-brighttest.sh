@@ -1,19 +1,20 @@
 #!/bin/bash
-# IrisXe v0.70.8 brightness + sleep test. Changes nothing: it only records.
+# IrisXe v0.70.9 brightness + sleep test. Changes nothing: it only records.
 # Finds out why the brightness slider always shows full, whether the brightness is remembered, and whether sleep and
 # wake (including "dark wake": awake with the screen off) work.
 #   sudo bash irisxe-brighttest.sh          the main test (slider, then sleep and wake), about 3 minutes
 #   sudo bash irisxe-brighttest.sh boot     run right after a restart: is the brightness restored at boot?
 #   sudo bash irisxe-brighttest.sh mode 2   brightness "probe" mode for the next restarts (0 = off, as v0.68.17;
-#                                           1 = as v0.68.18; 2 = both probe keys; 0 is the default)
+#                                           1 = as v0.68.18; 2 = both probe keys; 3 = 2 + the slider works
+#                                           through "brightness-probe" (v0.70.9); 0 is the default)
 # Results: a folder irisxe-bright-<time> and a zip of it in the same folder as this script.
 cd "$(dirname "$0")" || exit 1
 if [ "$(id -u)" != 0 ]; then echo "Run with sudo: sudo bash irisxe-brighttest.sh"; exit 1; fi
 if [ "$1" = "mode" ]; then
     case "$2" in
         0) nvram -d irisxe-probekeys; echo "== probe mode 0 (the default). Restart to use it." ;;
-        1|2) nvram irisxe-probekeys="$2"; echo "== probe mode $2 saved. Restart to use it." ;;
-        *) echo "Use: sudo bash irisxe-brighttest.sh mode 0   (or 1 or 2)" ;;
+        1|2|3) nvram irisxe-probekeys="$2"; echo "== probe mode $2 saved. Restart to use it." ;;
+        *) echo "Use: sudo bash irisxe-brighttest.sh mode 0   (or 1, 2 or 3)" ;;
     esac
     exit 0
 fi
