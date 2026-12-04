@@ -6,7 +6,7 @@ An open-source macOS driver for Intel Tiger Lake Iris Xe graphics (PCI ID `8086:
 
 ## Progress
 
-Rough estimates, updated with each build (v0.70.13):
+Rough estimates, updated with each build (v0.70.15):
 
 ```
 Display (panel, HiDPI, EDID)       ████████████████████ 100%
@@ -62,7 +62,7 @@ flowchart TD
 
 You need: a Tiger Lake laptop with Iris Xe (`8086:9a49`), macOS Sequoia, and OpenCore.
 
-**1. Build.** Upload this source to your GitHub repository. Open **Actions → IrisXe build → Run workflow**, enter the version (for example `0.70.13`) and run it. Download the `IrisXe-<version>` artifact and unzip it.
+**1. Build.** Upload this source to your GitHub repository. Open **Actions → IrisXe build → Run workflow**, enter the version (for example `0.70.15`) and run it. Download the `IrisXe-<version>` artifact and unzip it.
 
 **2. First time only: add IrisXeCore to OpenCore.** In `EFI/OC/config.plist`, under **Kernel → Add**, add an entry:
 
@@ -155,7 +155,7 @@ Useful extras:
 | `sudo bash irisxe-fulltest.sh` | Speed, memory and the GPU desktop; results in `~/Downloads/irisxe-results` |
 | `sudo bash irisxe-videodecode.sh` | Hardware video decoding check: video engine self-test and a test decode; `... compare movie.mp4` compares hardware and software pictures frame by frame; `... cpu` measures CPU while a video plays; `... choice movie.mp4` shows which decoder macOS picks for a movie |
 | `sudo bash irisxe-wallpapertest.sh` | Live wallpapers on the GPU |
-| `sudo bash irisxe-animtest.sh` | Window animation smoothness: minimizes and restores a Finder window by itself and measures frames per second |
+| `sudo bash irisxe-animtest.sh` | Window animation smoothness: minimizes and restores a Finder window by itself, measures frames per second and compares the current way with the speed fix being tested |
 | `./irisxe-metaltest --missing` | Metal calls apps made that the driver doesn't handle yet |
 
 **Live switches** (`sudo sysctl ...`): `debug.irisxe_scanout=0` copies frames instead of showing them directly; `debug.irisxe_async=0/1` asynchronous command buffers (on by default since v0.68.33, from 90 s after boot; boot-arg `-irisxenoasync` turns it off); `debug.irisxe_batch=N` draws per GPU job (6 by default since v0.68.35, from 90 s after boot; boot-arg `irisxebatch=N`). `debug.irisxe_flush=0/1` smart flushing between draws (off by default; boot-arg `-irisxeflush`); `debug.irisxe_worker=0/1` the GPU worker: a kernel thread runs apps' draws (off by default since v0.68.44 - slower with WindowServer waiting for it; boot-arg `-irisxeworker`). Chromium / Electron GPU processes (Brave, Claude, GitHub Desktop, VS Code ...) stay on their own software renderer unless named in `irisxe-apps`.

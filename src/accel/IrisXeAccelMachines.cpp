@@ -720,8 +720,11 @@ static void asyncState(const char *why) {
     strlcpy(sAsyncWhy, why, sizeof(sAsyncWhy));
     if (!IrisXeAccelerator::sInstance) return;
     char t[300];
-    snprintf(t, sizeof(t), "%s | %llu command buffers completed later, %llu signalled, %llu GPU timeouts, %llu waited in the queue (ring full) | WindowServer draw jobs waited for (v0.69.6): %llu",
-             sAsyncWhy, sAsyncCbs, sAsyncSignals, sAsyncTimeouts, sAsyncInline, sWsSync);
+    extern int gIrisXeWsPipe;
+    extern UInt64 IrisXeWsPipeStat(int);
+    snprintf(t, sizeof(t), "%s | %llu command buffers completed later, %llu signalled, %llu GPU timeouts, %llu waited in the queue (ring full) | WindowServer draw jobs waited for (v0.69.6): %llu | WindowServer pipelining %s: %llu jobs, %llu waits, %llu timeouts",
+             sAsyncWhy, sAsyncCbs, sAsyncSignals, sAsyncTimeouts, sAsyncInline, sWsSync, gIrisXeWsPipe == 1 ? "on" : "off",
+             IrisXeWsPipeStat(0), IrisXeWsPipeStat(1), IrisXeWsPipeStat(2));
     IrisXeAccelerator::sInstance->setProperty("IrisXe-AsyncState", t);
 }
 // an IOAccelEvent: 8 slots of (stamp index, value); index -1 = empty
@@ -863,6 +866,23 @@ void IrisXeTraceSet(int on) {
     IOFree(t, cap);
 }
 
+// ---- v0.70.15: WindowServer pipelining (debug.irisxe_wspipe=1) -----------------------------------------------------
+// WindowServer's command buffers still complete only after all their GPU work (the v0.69.6 line-flash fix), but the
+// draw jobs inside one command buffer no longer wait for each other: each job is handed to the GPU and the next is
+// built while it runs; the command buffer waits once, for its last job (also before any copy / compute command, so
+// those see finished pictures). Before, every job was a full round trip (submit, GPU, notice the end, wake up).
+int gIrisXeWsPipe = 0;
+static UInt32 sWsPipeSeq;
+static UInt64 sWsPipeJobs, sWsPipeWaits, sWsPipeTimeouts;
+UInt64 IrisXeWsPipeStat(int i) { return i == 0 ? sWsPipeJobs : i == 1 ? sWsPipeWaits : sWsPipeTimeouts; }
+static void wsPipeWait(IrisXeAccelerator *ax) {
+    if (!sWsPipeSeq || !ax) return;
+    UInt32 seq = sWsPipeSeq;
+    sWsPipeSeq = 0;
+    sWsPipeWaits++;
+    if (ax->coreWaitSeq(seq, 3000) == -3) sWsPipeTimeouts++;
+}
+
 IRISXE_SLOT_RET IrisXeCommandQueue::processCommandBuffer(unsigned int a, unsigned int b) {
     trace(this, 0, a, b);
     uint64_t t0 = mach_absolute_time();
@@ -883,6 +903,7 @@ IRISXE_SLOT_RET IrisXeCommandQueue::processCommandBuffer(unsigned int a, unsigne
         sAsyncCbs++;
         workSignal(sCbV);
     } else if (sCbAsync && IrisXeAccelerator::sInstance) asyncFinishCb(this, IrisXeAccelerator::sInstance);
+    wsPipeWait(IrisXeAccelerator::sInstance);            // v0.70.15: the command buffer ends with its GPU work done
     UInt64 ns = ktNs(mach_absolute_time() - t0);
     if (!sKtSince) sKtSince = t0;
     sKtCb++; sKtNs += ns; if (ns > sKtMaxNs) sKtMaxNs = ns;
@@ -1302,10 +1323,17 @@ static IRISXE_SLOT_RET runDraw(IOAccelCommandQueue *q, IrisXeAccelerator *ax, IO
     }
     UInt32 aseq = 0;
     irisxeWorkDrain();                              // v0.68.40: the worker was just switched off: its queue first
-    int r = ax->coreDraws((UInt32)space, batch, cnt, 2000, wantAsync ? &aseq : nullptr);
-    if (aseq) asyncNote(q, ax, list, aseq);
+    const bool wsPipe = isWS && !wantAsync && gIrisXeWsPipe == 1 && ax->coreABI() >= 10;   // v0.70.15
+    int r = ax->coreDraws((UInt32)space, batch, cnt, 2000, (wantAsync || wsPipe) ? &aseq : nullptr);
+    if (aseq && wsPipe) { sWsPipeSeq = aseq; sWsPipeJobs++; }
+    else if (aseq) asyncNote(q, ax, list, aseq);
     sKtLookNs += ktNs(tDraw - tLook); sKtDrawNs += ktNs(mach_absolute_time() - tDraw);   // v0.60.0
     sKtJobs++; sKtDraws += cnt;
+    if (sTraceOn) {                                 // v0.70.13: timeline - one draw job: (draws << 24) | us (lookups 'm')
+        UInt64 dus = ktNs(mach_absolute_time() - tDraw) / 1000, lus = ktNs(tDraw - tLook) / 1000;
+        IrisXeTrace('j', ((UInt32)cnt << 24) | (UInt32)(dus > 0xFFFFFF ? 0xFFFFFF : dus));
+        if (lus >= 50) IrisXeTrace('m', (UInt32)lus);
+    }
     if (cnt > 1) { ax->countMetal(11, 1); sBatchJobs++; sBatchDraws += cnt; }   // v0.49.0: batched jobs
     static UInt32 pubN;
     if (cnt > 1 || (++pubN & 63) == 1) batchStatPublish(cnt);
@@ -1317,6 +1345,16 @@ IRISXE_SLOT_RET IrisXeCommandQueue::processSegmentKernelCommand(IOAccelSegmentRe
         IOAccelKernelCommand const *cmd, IOAccelKernelCommand const *end) {
     const UInt32 *w = (const UInt32 *)cmd;
     trace(this, 4, w[0], w[1]);
+    // v0.70.13: timeline - every kernel command except draws (those have their own 'j') as 'x' = (kind << 24) | us
+    struct XeKcTime {
+        UInt32 kind; uint64_t t0;
+        ~XeKcTime() {
+            if (!sTraceOn || kind == XE_KCMD_DRAW) return;
+            uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+            uint64_t us = ns / 1000; if (us > 0xFFFFFF) us = 0xFFFFFF;
+            IrisXeTrace('x', ((kind & 0xFF) << 24) | (uint32_t)us);
+        }
+    } kcTime = { w[0], sTraceOn ? mach_absolute_time() : 0 };
     if (w[0] != XE_KCMD_FILL && w[0] != XE_KCMD_COPY && w[0] != XE_KCMD_DISPATCH && w[0] != XE_KCMD_DRAW && w[0] != XE_KCMD_COPY2D) {
         if (IrisXeAccelerator::sInstance) IrisXeAccelerator::sInstance->countMetal(5, 1);
         return IOAccelCommandQueue::processSegmentKernelCommand(list, cmd, end);
@@ -1324,6 +1362,7 @@ IRISXE_SLOT_RET IrisXeCommandQueue::processSegmentKernelCommand(IOAccelSegmentRe
     IrisXeAccelerator *ax = IrisXeAccelerator::sInstance;
     if (w[0] == XE_KCMD_DRAW && skipDone(cmd)) return 0;   // v0.49.0: already run with the draw before it
     if (w[0] != XE_KCMD_DRAW) irisxeWorkDrain();          // v0.68.40: queued draws first (order)
+    if (w[0] != XE_KCMD_DRAW) wsPipeWait(ax);              // v0.70.15: WindowServer's running draw jobs first
     if (ax && w[0] == XE_KCMD_DRAW)
         return runDraw(this, ax, (IOAccelTask *)getGPUTask(), (const XeDrawCmd *)cmd, (const UInt8 *)end, list);
     if (ax && w[0] == XE_KCMD_DISPATCH)

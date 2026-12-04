@@ -378,6 +378,18 @@ static int sysctlTiming SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, irisxe_timing, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlTiming, "I",
             "1: reset the frame timing (IrisXe-FrameTiming)");
+// v0.70.15: sudo sysctl debug.irisxe_wspipe=0/1 - WindowServer's draw jobs don't wait for each other (IrisXeAccelMachines)
+extern int gIrisXeWsPipe;
+static int sysctlWsPipe SYSCTL_HANDLER_ARGS {
+    int v = gIrisXeWsPipe;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v < 0 || v > 1) return EINVAL;
+    gIrisXeWsPipe = v;
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, irisxe_wspipe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlWsPipe, "I",
+            "1: WindowServer's draw jobs in one command buffer run back to back (it still waits at the end)");
 // v0.70.13: sudo sysctl debug.irisxe_trace=1 starts the frame timeline, =0 stops it and publishes IrisXe-Trace
 extern void IrisXeTraceSet(int on);          // IrisXeAccelMachines.cpp
 static int sysctlTrace SYSCTL_HANDLER_ARGS {
@@ -428,6 +440,7 @@ void IrisXeRegisterSysctl() {
     sysctl_register_oid(&sysctl__debug_irisxe_scanout);
     sysctl_register_oid(&sysctl__debug_irisxe_timing);
     sysctl_register_oid(&sysctl__debug_irisxe_trace);       // v0.70.13
+    sysctl_register_oid(&sysctl__debug_irisxe_wspipe);      // v0.70.15
     sysctl_register_oid(&sysctl__debug_irisxe_async);       // v0.63.0
     sysctl_register_oid(&sysctl__debug_irisxe_flush);       // v0.63.1
     sysctl_register_oid(&sysctl__debug_irisxe_batch);
