@@ -1,5 +1,5 @@
 #!/bin/bash
-# IrisXe animation test (v0.70.12). Changes nothing permanently: it measures how smooth window animations are.
+# IrisXe animation test (v0.70.13). Changes nothing permanently: it measures how smooth window animations are.
 # It opens a Finder window and minimizes / restores it 6 times by itself (the Dock "genie" animation), twice:
 #   round 1: with the current settings
 #   round 2: with WindowServer's GPU work running in the background again (debug.irisxe_async=2, the setting before
@@ -56,6 +56,22 @@ top -l 4 -s 3 -n 12 -o cpu -stats pid,command,cpu,threads > "$OUT/top.txt" &
 TP=$!
 round "round 1: async $ASYNC0 (current)"
 wait $SP $TP 2>/dev/null
+
+# v0.70.13: frame timeline - every step of every frame with a time stamp, 3 minimize / restore cycles
+if sysctl -n debug.irisxe_trace > /dev/null 2>&1; then
+    echo "== timeline: 3 more minimize / restore cycles (don't touch anything)..."
+    sysctl debug.irisxe_trace=1 > /dev/null 2>&1
+    for i in 1 2 3; do
+        osa 'tell application "Finder" to set collapsed of window 1 to true' > /dev/null
+        sleep 1.3
+        osa 'tell application "Finder" to set collapsed of window 1 to false' > /dev/null
+        sleep 1.3
+    done
+    sysctl debug.irisxe_trace=0 > /dev/null 2>&1
+    sleep 1
+    ioreg -l -w0 | grep -o '"IrisXe-Trace" = "[^"]*"' > "$OUT/timeline.txt"
+    echo "timeline: $(wc -c < "$OUT/timeline.txt") bytes" >> "$OUT/info.txt"
+fi
 
 echo "== round 2 of 2: WindowServer GPU work in the background (async 2)..."
 sysctl debug.irisxe_async=2 > /dev/null 2>&1

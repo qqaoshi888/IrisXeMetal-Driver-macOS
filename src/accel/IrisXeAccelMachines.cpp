@@ -821,9 +821,55 @@ static void asyncFinishCb(IOAccelCommandQueue *q, IrisXeAccelerator *ax) {
     }
 }
 
+// ---- v0.70.13: frame timeline recorder (debug.irisxe_trace=1 starts, =0 stops and publishes IrisXe-Trace) -----------
+// Every step of a frame with a time stamp, to find where window animations lose time. Off unless switched on.
+struct XeTraceEv { uint64_t t; uint32_t arg; char type; };
+static const uint32_t kTraceMax = 16000;
+static XeTraceEv *sTraceBuf;
+static volatile SInt32 sTraceN;
+static volatile bool sTraceOn;
+static uint64_t sTraceT0;
+void IrisXeTrace(char type, uint32_t arg) {
+    if (!sTraceOn || !sTraceBuf) return;
+    SInt32 i = OSIncrementAtomic(&sTraceN);
+    if (i < 0 || (uint32_t)i >= kTraceMax) return;
+    sTraceBuf[i].t = mach_absolute_time(); sTraceBuf[i].arg = arg; sTraceBuf[i].type = type;
+}
+void IrisXeTraceSet(int on) {
+    if (on) {
+        if (!sTraceBuf) {
+            sTraceBuf = (XeTraceEv *)IOMalloc(sizeof(XeTraceEv) * kTraceMax);
+            if (sTraceBuf) bzero(sTraceBuf, sizeof(XeTraceEv) * kTraceMax);
+        }
+        if (!sTraceBuf) return;
+        sTraceOn = false;
+        sTraceN = 0; sTraceT0 = mach_absolute_time();
+        sTraceOn = true;
+        return;
+    }
+    sTraceOn = false;
+    if (!sTraceBuf || !IrisXeAccelerator::sInstance) return;
+    IOSleep(20);                                         // let writers that already took a slot finish
+    uint32_t n = (uint32_t)sTraceN; if (n > kTraceMax) n = kTraceMax;
+    size_t cap = (size_t)n * 20 + 64;
+    char *t = (char *)IOMalloc(cap);
+    if (!t) return;
+    size_t o = (size_t)snprintf(t, cap, "v1 %u events (us type arg):", n);
+    for (uint32_t i = 0; i < n && o + 24 < cap; i++) {
+        uint64_t ns = 0; absolutetime_to_nanoseconds(sTraceBuf[i].t - sTraceT0, &ns);
+        o += (size_t)snprintf(t + o, cap - o, " %llu%c%u", ns / 1000, sTraceBuf[i].type, sTraceBuf[i].arg);
+    }
+    IrisXeAccelerator::sInstance->setProperty("IrisXe-Trace", t);
+    IOFree(t, cap);
+}
+
 IRISXE_SLOT_RET IrisXeCommandQueue::processCommandBuffer(unsigned int a, unsigned int b) {
     trace(this, 0, a, b);
     uint64_t t0 = mach_absolute_time();
+    char who0[20] = "?";
+    if (sTraceOn) proc_selfname(who0, sizeof(who0));
+    const char tcls = !strcmp(who0, "WindowServer") ? 'C' : !strcmp(who0, "Dock") ? 'D' : 'A';
+    IrisXeTrace(tcls, 0);                                // v0.70.13: command buffer starts (C WindowServer, D Dock, A app)
     sCbAsync = false; sCbSeq = 0;                        // v0.63.0
     sCbWork = false;                                     // v0.68.40
     IRISXE_SLOT_RET r = IOAccelCommandQueue::processCommandBuffer(a, b);
@@ -840,6 +886,7 @@ IRISXE_SLOT_RET IrisXeCommandQueue::processCommandBuffer(unsigned int a, unsigne
     UInt64 ns = ktNs(mach_absolute_time() - t0);
     if (!sKtSince) sKtSince = t0;
     sKtCb++; sKtNs += ns; if (ns > sKtMaxNs) sKtMaxNs = ns;
+    IrisXeTrace((char)(tcls + 32), (uint32_t)(ns / 1000));   // v0.70.13: c/d/a = ends, arg = its time in us
     if ((sKtCb & 31) == 0) ktPublish();
     trace(this, 0, (UInt32)r, 0xFFFF);
     return r;

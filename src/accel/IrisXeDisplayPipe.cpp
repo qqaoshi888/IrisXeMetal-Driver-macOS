@@ -17,7 +17,8 @@ static const IRISXE_SLOT_RET kXeNotHandled = 0xe0014042;   // Apple's base submi
 static const uint32_t kXeBGRA = 0x42475241;                // 'BGRA': what CoreDisplay's DisplaySurface uses
 static char sPipeStatus[640];
 extern int IrisXeScanMode();
-extern void IrisXeFrameTimingPublish(const char *t);         // IrisXeAccelMachines.cpp: IrisXe-FrameTiming
+extern void IrisXeFrameTimingPublish(const char *t);
+extern void IrisXeTrace(char type, uint32_t arg);                  // v0.70.13: IrisXeAccelMachines.cpp         // IrisXeAccelMachines.cpp: IrisXe-FrameTiming
 static inline uint64_t xeNs(uint64_t abs) { uint64_t ns = 0; absolutetime_to_nanoseconds(abs, &ns); return ns; }                                // IrisXeAccel.cpp: debug.irisxe_scanout
 
 extern void IrisXeDisplayPipeStep(const char *step);        // IrisXeAccelMachines.cpp: IrisXe-DisplayPipe property
@@ -167,6 +168,7 @@ void IrisXeDisplayPipe::vblTick(OSObject *owner, IOTimerEventSource *t) {
         else if (fc != self->xeFc) {
             self->xeFc = fc; self->xeFcStuckSince = now; self->xeFcOK = true;
             self->xeRealVbl++; vbl = true;
+            IrisXeTrace('V', line);                       // v0.70.13: real vertical blank (scanline seen)
             self->xeLineSum += line; if (line > self->xeLineMax) self->xeLineMax = line;
             self->xeVblUS = 0;
         } else if (xeNs(now - self->xeFcStuckSince) > 50000000ULL) self->xeFcOK = false;   // 50 ms: not moving
@@ -178,10 +180,11 @@ void IrisXeDisplayPipe::vblTick(OSObject *owner, IOTimerEventSource *t) {
             self->xeVblUS -= 16667;
             if (self->xeVblUS > 16667) self->xeVblUS = 0;
             self->xeTimerVbl++; vbl = true;
+            IrisXeTrace('v', 0);
         }
     }
     // while a flip waits for the panel: tell the family the moment it is on screen
-    if (self->xePendIdx >= 0 && self->flipLanded()) self->signalTransactionInterrupt(nullptr);
+    if (self->xePendIdx >= 0 && self->flipLanded()) { IrisXeTrace('L', 0); self->signalTransactionInterrupt(nullptr); }
     if (vbl) {
         // Apple's signalVBLInterrupt: wakes VBL waiters while VBL is enabled, and raises the transaction interrupt
         // while a transaction is waiting for one (both checked inside; safe from any thread, meant for interrupts)
@@ -209,8 +212,8 @@ void IrisXeDisplayPipe::vblTick(OSObject *owner, IOTimerEventSource *t) {
     t->setTimeoutUS(self->xePeriodUS);
 }
 
-IRISXE_SLOT_RET IrisXeDisplayPipe::enableVBLInterrupt()  { xeVBL = true;  return 0; }   // the timer always runs
-IRISXE_SLOT_RET IrisXeDisplayPipe::disableVBLInterrupt() { xeVBL = false; return 0; }
+IRISXE_SLOT_RET IrisXeDisplayPipe::enableVBLInterrupt()  { if (!xeVBL) IrisXeTrace('E', 0); xeVBL = true;  return 0; }   // the timer always runs
+IRISXE_SLOT_RET IrisXeDisplayPipe::disableVBLInterrupt() { if (xeVBL) IrisXeTrace('e', 0); xeVBL = false; return 0; }
 
 // v0.56.1: counted, so a test shows whether IOPresentment's transactions reach the kernel at all
 IRISXE_SLOT_RET IrisXeDisplayPipe::newDisplayPipeTransaction() {
@@ -230,6 +233,7 @@ IRISXE_SLOT_RET IrisXeDisplayPipe::validateTransaction(IOAccelDisplayPipeTransac
 IRISXE_SLOT_RET IrisXeDisplayPipe::submitTransaction(IOAccelDisplayPipeTransaction2 *tx) {
     if (++xeSubmit <= 3) IOLog("IrisXeAccel: display pipe: submit #%u\n", xeSubmit);
     xeSubmitT = mach_absolute_time();                // v0.59.1: the family now waits for the frame's GPU work
+    IrisXeTrace('S', 0);                             // v0.70.13
     // "no GPU flip": the family waits for the image's GPU work (barrier event), then calls performTransaction
     return kXeNotHandled;
 }
@@ -376,6 +380,7 @@ void IrisXeDisplayPipe::dropSources() {
 
 IRISXE_SLOT_RET IrisXeDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) {
     if (++xePerform <= 3) IOLog("IrisXeAccel: display pipe: perform #%u\n", xePerform);
+    IrisXeTrace('P', 0);                             // v0.70.13
     IOSurface *s = tx ? tx->getPlaneIOSurface(0, 0) : nullptr;
     if (!s) { xeSkipped++; signalTransactionInterrupt(nullptr); return 0; }   // nothing to show (e.g. gamma only)
     uint32_t fmt = s->getPixelFormat();
@@ -419,6 +424,7 @@ IRISXE_SLOT_RET IrisXeDisplayPipe::performTransaction(IOAccelDisplayPipeTransact
         if (xePendIdx >= 0 && flipLanded()) { xeShowIdx = xePendIdx; xePendIdx = -1; xePendAddr = 0; }
         int i = srcSlot(md, (h - 1) * bpr + w * 4);
         if (i >= 0 && scanShow(i, w, h, bpr)) {
+            IrisXeTrace('F', (uint32_t)i);               // v0.70.13: flip armed
             xeDirect++; xeFrames++;
             if (xeFrames == 1 || (xeFrames & 1023) == 0) {
                 char m[96];
@@ -472,11 +478,11 @@ IRISXE_SLOT_RET IrisXeDisplayPipe::performTransaction(IOAccelDisplayPipeTransact
 
 IRISXE_SLOT_RET IrisXeDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *tx) {
     xeComplete++;
-    if (xePendIdx < 0) return 1;            // copied: on screen already
+    if (xePendIdx < 0) { IrisXeTrace('K', 0); return 1; }   // copied: on screen already (v0.70.13: K = said complete)
     // v0.59.0: a flip is complete when the panel shows it; WindowServer may then draw into the previous image
     bool landed = flipLanded();
     uint64_t ns = xeNs(mach_absolute_time() - xePendSince);
-    if (!landed && ns < 100000000ULL) return 0;
+    if (!landed && ns < 100000000ULL) { IrisXeTrace('k', 0); return 0; }   // v0.70.13: k = asked, not yet
     if (xeLock) IOLockLock(xeLock);
     if (xePendIdx >= 0) {
         if (landed) { xeFlipNs += ns; xeFlipCount++; if (ns > xeFlipMaxNs) xeFlipMaxNs = ns; }
@@ -488,6 +494,7 @@ IRISXE_SLOT_RET IrisXeDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTrans
         xeShowIdx = xePendIdx; xePendIdx = -1; xePendAddr = 0;
     }
     if (xeLock) IOLockUnlock(xeLock);
+    IrisXeTrace('K', 1);
     return 1;
 }
 

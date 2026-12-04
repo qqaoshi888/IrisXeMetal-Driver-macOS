@@ -378,6 +378,17 @@ static int sysctlTiming SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, irisxe_timing, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlTiming, "I",
             "1: reset the frame timing (IrisXe-FrameTiming)");
+// v0.70.13: sudo sysctl debug.irisxe_trace=1 starts the frame timeline, =0 stops it and publishes IrisXe-Trace
+extern void IrisXeTraceSet(int on);          // IrisXeAccelMachines.cpp
+static int sysctlTrace SYSCTL_HANDLER_ARGS {
+    int v = 0;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    IrisXeTraceSet(v ? 1 : 0);
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, irisxe_trace, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlTrace, "I",
+            "1: start the frame timeline recorder, 0: stop it and publish IrisXe-Trace");
 // v0.67.0: sudo sysctl debug.irisxe_vcstest=1 - one test job on the video engine (VCS0), report in IrisXe-VCS
 // (IrisXeCore) and IrisXe-VCSTest here; reading gives the last result (0 ran, -3 no run, -4 no VDBox 0, -2 old core)
 static int gIrisXeVcsResult = 1;
@@ -416,6 +427,7 @@ void IrisXeRegisterSysctl() {
     sysctl_register_oid(&sysctl__debug_irisxe_dpipe);
     sysctl_register_oid(&sysctl__debug_irisxe_scanout);
     sysctl_register_oid(&sysctl__debug_irisxe_timing);
+    sysctl_register_oid(&sysctl__debug_irisxe_trace);       // v0.70.13
     sysctl_register_oid(&sysctl__debug_irisxe_async);       // v0.63.0
     sysctl_register_oid(&sysctl__debug_irisxe_flush);       // v0.63.1
     sysctl_register_oid(&sysctl__debug_irisxe_batch);
