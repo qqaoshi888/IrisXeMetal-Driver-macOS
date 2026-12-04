@@ -39,7 +39,8 @@ IrisXeBacklight *IrisXeBacklight::withFramebuffer(IrisXeFB *framebuffer) {
 
 UInt32 IrisXeBacklight::readProbeMode() {
     if (PE_parse_boot_argn("-irisxeprobekeys", nullptr, 0)) return 2;
-    UInt32 m = 0;   // v0.68.21: none by default again. v0.68.20's default 2 worked when the panel came up dimmed, but with
+    UInt32 m = 3;   // v0.70.10: mode 3 is the default (tested 4 Dec: slider remembered after restarts, dimmed and full,
+                    // slider + keys work). NVRAM "irisxe-probekeys" (0-3) still overrides. Before: v0.68.21: none by default again. v0.68.20's default 2 worked when the panel came up dimmed, but with
                     // it at full CoreDisplay sent the slider to "brightness-probe" and pinned linear-brightness at 1024
     IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane);
     if (!options) return m;

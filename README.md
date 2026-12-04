@@ -6,11 +6,11 @@ An open-source macOS driver for Intel Tiger Lake Iris Xe graphics (PCI ID `8086:
 
 ## Progress
 
-Rough estimates, updated with each build (v0.70.9):
+Rough estimates, updated with each build (v0.70.10):
 
 ```
 Display (panel, HiDPI, EDID)       ████████████████████ 100%
-Brightness, sleep and wake         █████████████████░░░  85%
+Brightness, sleep and wake         ███████████████████░  95%
 GPU-drawn desktop (from boot)      ██████████████████░░  90%
 Metal for apps                     █████████████░░░░░░░  65%
 Hardware video decoding            ██████████████░░░░░░  70%
@@ -20,7 +20,7 @@ Full acceleration overall          ███████████████
 ### Working
 
 - ✅ Built-in panel at its native resolution, with HiDPI modes
-- ✅ Brightness keys and slider, display sleep, system sleep and wake (the slider shows full after a restart: being fixed)
+- ✅ Brightness keys and slider, display sleep, system sleep and wake; the brightness and the slider position are remembered after a restart
 - 🚧 Other laptop panels (issue #1): after sleep the eDP link is now retrained with the lanes and speed the firmware chose (for example 4 lanes) instead of fixed values - needs testing on those laptops
 - ✅ The GPU draws the whole desktop from boot: smooth animations, transparency and blur
 - ✅ Metal: compute, drawing, textures, our own shader compiler (Metal shaders → Iris Xe code)
@@ -62,7 +62,7 @@ flowchart TD
 
 You need: a Tiger Lake laptop with Iris Xe (`8086:9a49`), macOS Sequoia, and OpenCore.
 
-**1. Build.** Upload this source to your GitHub repository. Open **Actions → IrisXe build → Run workflow**, enter the version (for example `0.70.9`) and run it. Download the `IrisXe-<version>` artifact and unzip it.
+**1. Build.** Upload this source to your GitHub repository. Open **Actions → IrisXe build → Run workflow**, enter the version (for example `0.70.10`) and run it. Download the `IrisXe-<version>` artifact and unzip it.
 
 **2. First time only: add IrisXeCore to OpenCore.** In `EFI/OC/config.plist`, under **Kernel → Add**, add an entry:
 
