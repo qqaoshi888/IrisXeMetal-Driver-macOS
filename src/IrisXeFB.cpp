@@ -234,20 +234,41 @@ int IrisXeFB::auxNativeWrite(UInt32 addr, const UInt8 *buf, int len) {
 // v0.70.8: read once at boot, while the firmware's link is still up (before we ever retrain).
 void IrisXeFB::readFirmwareLink() {
     if (fwLinkRead) return;
-    UInt8 bw = 0, lc = 0, rs = 0;
+    UInt8 bw = 0, lc = 0, rs = 0, tab[16] = {};
     bool okBw = auxNativeRead(0x100, &bw, 1) == 1, okLc = auxNativeRead(0x101, &lc, 1) == 1, okRs = auxNativeRead(0x115, &rs, 1) == 1;
+    bool okTab = auxNativeRead(0x010, tab, 16) == 16;              // eDP 1.4 SUPPORTED_LINK_RATES (8 x 16-bit, 200 kHz)
     UInt8 lanes = lc & 0x1F;
-    bool bwValid = bw == 0x00 || bw == 0x06 || bw == 0x0A || bw == 0x14 || bw == 0x1E;
-    char rep[200];
-    if (okBw && okLc && bwValid && (lanes == 1 || lanes == 2 || lanes == 4) && (bw != 0 || (okRs && rs < 8))) {
-        fwLinkBw = bw; fwRateSel = bw ? 0 : rs; fwLanes = lanes; fwEnhanced = (lc & 0x80) != 0;
+    // v0.70.12 (issue #1, MaxGivno): their Samsung ATNA56XG04-0 showed LINK_BW_SET 0x01 with rate-select 2 (5.4 Gbps,
+    // 4 lanes) - not a standard link-rate code, so v0.70.8 fell back to rate-select 6 + 2 lanes. Now: a standard code
+    // (0x06/0x0A/0x14/0x1E) wins; anything else means "rate-select is in use" when 0x115 points at a real entry of the
+    // panel's rate table (or the table can't be read); LINK_BW_SET is then written as 0, as the eDP spec asks.
+    bool stdBw = bw == 0x06 || bw == 0x0A || bw == 0x14 || bw == 0x1E;
+    UInt32 rateKHz = 0;
+    if (okTab && rs < 8) rateKHz = (UInt32)(tab[rs * 2] | (tab[rs * 2 + 1] << 8)) * 200;
+    bool rsValid = okRs && rs < 8 && (!okTab || rateKHz != 0);
+    char tabTxt[80] = "";
+    if (okTab) {
+        size_t o = 0;
+        for (int i = 0; i < 8; i++) {
+            UInt32 r = (UInt32)(tab[i * 2] | (tab[i * 2 + 1] << 8)) * 200;
+            if (!r) break;
+            o += snprintf(tabTxt + o, sizeof(tabTxt) - o, "%s%u:%u.%02u", i ? " " : "", i, r / 1000000, r / 10000 % 100);
+            if (o >= sizeof(tabTxt)) break;
+        }
+    }
+    char rep[300];
+    if (okBw && okLc && (lanes == 1 || lanes == 2 || lanes == 4) && (stdBw || rsValid)) {
+        fwLinkBw = stdBw ? bw : 0; fwRateSel = stdBw ? 0 : rs; fwLanes = lanes; fwEnhanced = (lc & 0x80) != 0;
         fwLinkRead = true;
-        snprintf(rep, sizeof(rep), "from firmware: %s 0x%02x, %u lanes, enhanced framing %s | DDI_BUF_CTL width %u lanes",
-                 bw ? "link rate code" : "rate-select index", bw ? bw : rs, lanes, fwEnhanced ? "on" : "off",
-                 ((readReg(DDI_BUF_CTL_A_R) >> 1) & 7) + 1);
+        snprintf(rep, sizeof(rep), "from firmware: %s 0x%02x%s, %u lanes, enhanced framing %s | DDI_BUF_CTL width %u lanes | "
+                 "DPCD 0x100=%02x 0x101=%02x 0x115=%02x | panel rates (Gbps): %s",
+                 stdBw ? "link rate code" : "rate-select index", stdBw ? bw : rs,
+                 (!stdBw && bw) ? " (LINK_BW_SET was not a standard code: will write 0)" : "",
+                 lanes, fwEnhanced ? "on" : "off", ((readReg(DDI_BUF_CTL_A_R) >> 1) & 7) + 1, bw, lc, rs,
+                 okTab ? tabTxt : "table not readable");
     } else {
-        snprintf(rep, sizeof(rep), "DPCD read failed or odd (0x100=%02x 0x101=%02x 0x115=%02x) - using rate-select 6, 2 lanes",
-                 bw, lc, rs);
+        snprintf(rep, sizeof(rep), "DPCD read failed or odd (0x100=%02x 0x101=%02x 0x115=%02x, panel rates: %s) - using "
+                 "rate-select 6, 2 lanes", bw, lc, rs, okTab ? tabTxt : "table not readable");
     }
     setProperty("IrisXe-LinkConfig", rep);
 }
