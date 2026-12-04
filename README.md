@@ -6,7 +6,7 @@ An open-source macOS driver for Intel Tiger Lake Iris Xe graphics (PCI ID `8086:
 
 ## Progress
 
-Rough estimates, updated with each build (v0.70.0):
+Rough estimates, updated with each build (v0.70.7):
 
 ```
 Display (panel, HiDPI, EDID)       ████████████████████ 100%
@@ -61,7 +61,7 @@ flowchart TD
 
 You need: a Tiger Lake laptop with Iris Xe (`8086:9a49`), macOS Sequoia, and OpenCore.
 
-**1. Build.** Upload this source to your GitHub repository. Open **Actions → IrisXe build → Run workflow**, enter the version (for example `0.70.0`) and run it. Download the `IrisXe-<version>` artifact and unzip it.
+**1. Build.** Upload this source to your GitHub repository. Open **Actions → IrisXe build → Run workflow**, enter the version (for example `0.70.7`) and run it. Download the `IrisXe-<version>` artifact and unzip it.
 
 **2. First time only: add IrisXeCore to OpenCore.** In `EFI/OC/config.plist`, under **Kernel → Add**, add an entry:
 
@@ -102,6 +102,7 @@ Useful extras:
 |---|---|
 | `-irisxeoff` | Safe mode: all IrisXe kexts do nothing. Add it from OpenCore's boot menu if a build doesn't start |
 | `-irisxenovideo` | Hardware video decoding off: apps decode video on the CPU |
+| `-irisxevcsirq` | Test only: the video engine wakes the decoder with an interrupt instead of a CPU wait loop (less CPU while playing video) |
 | `-irisxecpu` | CPU-drawn desktop (GPU desktop off) |
 | `-irisxedemo` | Show the old GPU test colour bars on the boot screen |
 
@@ -151,7 +152,7 @@ Useful extras:
 | Script | Tests |
 |---|---|
 | `sudo bash irisxe-fulltest.sh` | Speed, memory and the GPU desktop; results in `~/Downloads/irisxe-results` |
-| `sudo bash irisxe-videodecode.sh` | Hardware video decoding check: video engine self-test and a test decode; `... compare movie.mp4` compares hardware and software pictures frame by frame |
+| `sudo bash irisxe-videodecode.sh` | Hardware video decoding check: video engine self-test and a test decode; `... compare movie.mp4` compares hardware and software pictures frame by frame; `... cpu` measures CPU while a video plays; `... choice movie.mp4` shows which decoder macOS picks for a movie |
 | `sudo bash irisxe-wallpapertest.sh` | Live wallpapers on the GPU |
 | `./irisxe-metaltest --missing` | Metal calls apps made that the driver doesn't handle yet |
 

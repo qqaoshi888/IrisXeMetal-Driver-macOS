@@ -218,9 +218,13 @@ IRISXE_SLOT_RET IrisXeDisplayPipe::newDisplayPipeTransaction() {
     return IOAccelDisplayPipe::newDisplayPipeTransaction();
 }
 
+// v0.70.6: back to exactly the v0.70.0 validateTransaction. v0.70.1-v0.70.5 looked at every image of every transaction
+// here (getPlaneIOSurface for planes/layers 0-3, setProperty) and ALL of them stopped the boot at the Apple logo - not
+// only the builds that refused layers - so the looking itself is the suspect. Full-screen video is solved later
+// another way (tested with a boot-arg first, never by default).
 IRISXE_SLOT_RET IrisXeDisplayPipe::validateTransaction(IOAccelDisplayPipeTransaction2 *tx) {
     if (++xeValidate <= 3) IOLog("IrisXeAccel: display pipe: validate #%u\n", xeValidate);
-    return 0;   // like Apple's base class; transactions without an image (gamma only) are fine too
+    return 0;   // like Apple's base class
 }
 
 IRISXE_SLOT_RET IrisXeDisplayPipe::submitTransaction(IOAccelDisplayPipeTransaction2 *tx) {

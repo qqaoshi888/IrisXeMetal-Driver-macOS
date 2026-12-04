@@ -283,6 +283,13 @@ static bool surfShadow(XeSurf &e, IOSurface *sf) {
     return true;
 }
 // Y-major tiles (128 bytes x 32 rows, 16-byte columns of 32 rows each) -> the linear IOSurface
+// v0.70.4: walks the shadow in memory order (each 16-byte column of a tile is 512 bytes in a row) and copies with
+// fixed 16-byte moves; v0.70.3 called memcpy once per 16 bytes and jumped 512 bytes in the source each time.
+static UInt64 sDetileTotUs; static UInt32 sDetileMaxUs;
+static inline void copy16(UInt8 *d, const UInt8 *s) {
+    UInt64 a, b; __builtin_memcpy(&a, s, 8); __builtin_memcpy(&b, s + 8, 8);
+    __builtin_memcpy(d, &a, 8); __builtin_memcpy(d + 8, &b, 8);
+}
 static void surfDetile(XeSurf &e) {
     if (!e.sh || !e.map) return;
     uint64_t t0; clock_get_uptime(&t0);
@@ -292,21 +299,35 @@ static void surfDetile(XeSurf &e) {
     const UInt32 tilesPerRow = e.P >> 7;
     for (UInt32 p = 0; p < 2; p++) {
         const UInt8 *src = sh + e.off[p];
-        for (UInt32 y = 0; y < e.h[p]; y++) {
-            UInt64 d = (UInt64)e.so[p] + (UInt64)y * e.bpr[p];
-            if (d + e.w > dlen) break;
-            UInt8 *row = dst + d;
-            const UInt8 *trow = src + (UInt64)(y >> 5) * tilesPerRow * 4096 + (y & 31) * 16;
-            for (UInt32 x = 0; x < e.w; x += 16) {
-                const UInt8 *s16 = trow + (UInt64)(x >> 7) * 4096 + ((x & 127) >> 4) * 512;
-                UInt32 n = e.w - x < 16 ? e.w - x : 16;
-                memcpy(row + x, s16, n);
+        const UInt32 H = e.h[p], W = e.w, bpr = e.bpr[p];
+        // rows that fit in the IOSurface mapping
+        UInt32 hOk = H;
+        while (hOk && (UInt64)e.so[p] + (UInt64)(hOk - 1) * bpr + W > dlen) hOk--;
+        for (UInt32 ty = 0; ty < hOk; ty += 32) {
+            const UInt32 nr = hOk - ty < 32 ? hOk - ty : 32;
+            UInt8 *band = dst + e.so[p] + (UInt64)ty * bpr;
+            const UInt8 *tsrc = src + (UInt64)(ty >> 5) * tilesPerRow * 4096;
+            for (UInt32 tx = 0; tx < tilesPerRow; tx++) {
+                const UInt8 *tile = tsrc + (UInt64)tx * 4096;
+                for (UInt32 c = 0; c < 8; c++) {
+                    const UInt32 x = tx * 128 + c * 16;
+                    if (x >= W) break;
+                    const UInt8 *col = tile + c * 512;
+                    UInt8 *d = band + x;
+                    if (W - x >= 16) {
+                        for (UInt32 r = 0; r < nr; r++) copy16(d + (UInt64)r * bpr, col + r * 16);
+                    } else {
+                        for (UInt32 r = 0; r < nr; r++) memcpy(d + (UInt64)r * bpr, col + r * 16, W - x);
+                    }
+                }
             }
         }
     }
     uint64_t t1; clock_get_uptime(&t1);
     UInt64 ns; absolutetime_to_nanoseconds(t1 - t0, &ns);
     sDetileUs = (UInt32)(ns / 1000);
+    sDetileTotUs += sDetileUs;
+    if (sDetileUs > sDetileMaxUs) sDetileMaxUs = sDetileUs;
     sDetiled++; e.detiles++;
 }
 // after a decode job: de-tile the picture(s) the job wrote
@@ -534,9 +555,9 @@ static void videoPublish() {
     char t[2000];
     snprintf(t, sizeof(t), "stage %d%s | jobs run %u (GPU %llu us average), failed %u, timeouts %u | not run: %u (unresolved "
              "patch addresses %u, unknown codec tokens %u) | fences passed %u | streams of other contexts %u | "
-             "compression bits cleared %u | tiled shadows %u, frames de-tiled %u (last %u us) | row stores moved to memory %u | data buffers mapped %u (failed %u) | self-test: %s",
+             "compression bits cleared %u | tiled shadows %u, frames de-tiled %u (last %u us, average %llu us, max %u us) | row stores moved to memory %u | data buffers mapped %u (failed %u) | self-test: %s",
              sStage, sDecodeOff ? " (OFF after 3 GPU timeouts)" : "", sVRun, sVRun ? sVGpuUs / sVRun : 0ULL, sVFail, sVHangs,
-             sVNoRun, sVBadPatch, sVUnknownTok, sVFences, sVOtherCtx, sVAttrFix, sShadowed, sDetiled, sDetileUs, sVRowFixed, sVMapOk, sVMapFail, sVSelf);
+             sVNoRun, sVBadPatch, sVUnknownTok, sVFences, sVOtherCtx, sVAttrFix, sShadowed, sDetiled, sDetileUs, sDetiled ? sDetileTotUs / sDetiled : 0ULL, sDetileMaxUs, sVRowFixed, sVMapOk, sVMapFail, sVSelf);
     sVideoAccel->setProperty("IrisXe-VideoDecode", t);
 }
 int IrisXeVideoStage() { return sStage; }

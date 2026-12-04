@@ -1,5 +1,5 @@
 #!/bin/bash
-# IrisXe v0.70.0 hardware video decoding test (H.264 on Tiger Lake's video engine VCS0).
+# IrisXe v0.70.7 hardware video decoding test (H.264 on Tiger Lake's video engine VCS0).
 # Apple's Ice Lake video driver is allowed to use our decoder for ONE boot (the switch erases itself at the start of
 # that boot, so the boot after it is normal again). On that boot this script goes through the stages live - no more
 # restarts:
@@ -8,15 +8,31 @@
 #   stage C  sudo sysctl debug.irisxe_video=3   real decoding, no recording (speed)
 # Any GPU timeout resets the video engine only (the desktop keeps running); after 3 timeouts decoding switches itself
 # off for the rest of the boot and apps decode in software again.
-#   (v0.70.0: decoding is on at every boot; "prepare" is no longer needed)
+#   (v0.70.7: decoding is on at every boot; "prepare" is no longer needed)
 #   sudo bash irisxe-videodecode.sh           after that restart: run the stages, collect everything in a zip
 cd "$(dirname "$0")" || exit 1
 if [ "$(id -u)" != 0 ]; then echo "Run with sudo: sudo bash irisxe-videodecode.sh $1"; exit 1; fi
 if [ "$1" = prepare ]; then
-    echo "v0.70.0: hardware video decoding is on at every boot - no 'prepare' needed. Just run: sudo bash irisxe-videodecode.sh"
+    echo "v0.70.7: hardware video decoding is on at every boot - no 'prepare' needed. Just run: sudo bash irisxe-videodecode.sh"
     exit 0
 fi
-# v0.70.0: sudo bash irisxe-videodecode.sh compare [movie.mp4]   (after the normal run)
+# v0.70.7: sudo bash irisxe-videodecode.sh choice [movie.mp4]
+#   QuickTime decoded an H.264 movie in software although our hardware decoder decodes the same file bit-exact.
+#   This shows which decoder VideoToolbox picks when hardware is only allowed (not required), the GPU ids involved,
+#   and plays the movie with AVPlayer (QuickTime's way) for 4 seconds while counting our hardware jobs. No restart.
+if [ "$1" = choice ]; then
+    U=$(stat -f %Su /dev/console)
+    OUT="irisxe-videochoice-$(date +%H%M%S).txt"
+    chmod +x ./irisxe-vtdecode; xattr -c ./irisxe-vtdecode 2>/dev/null
+    MOVIE="$2"
+    if [ -n "$MOVIE" ] && [ ! -f "$MOVIE" ]; then echo "No such movie file: $MOVIE (drag the file into Terminal to get its path)"; MOVIE=""; fi
+    echo "Checking - about 30 seconds..."
+    { kextstat 2>/dev/null | grep -i irisxe | awk '{print $6, $7}'; sudo -u "$U" ./irisxe-vtdecode --choice "$MOVIE" 2>&1; } | tee "$OUT"
+    chown "$U" "$OUT"
+    echo; echo "== done: send $OUT (in $(pwd))"
+    exit 0
+fi
+# v0.70.7: sudo bash irisxe-videodecode.sh compare [movie.mp4]   (after the normal run)
 #   decodes the same frames with the software and the hardware decoder and compares them picture by picture:
 #   640x480 Main, 1920x1080 Main, 1920x1080 High + B-frames, and the first 60 frames of the movie if you name one.
 if [ "$1" = compare ]; then
@@ -36,8 +52,29 @@ if [ "$1" = compare ]; then
     echo; echo "== done: send $OUT.zip (in $(pwd))"
     exit 0
 fi
+# v0.70.7: sudo bash irisxe-videodecode.sh cpu
+#   play a video in QuickTime Player (in a window, not full screen) and start this: for 20 seconds it records the CPU
+#   used by the video apps and by the kernel, and how long our driver needs per frame to copy the picture.
+if [ "$1" = cpu ]; then
+    U=$(stat -f %Su /dev/console)
+    OUT="irisxe-videocpu-$(date +%H%M%S).txt"
+    dec() { ioreg -l -w0 | grep -oE '"IrisXe-Video(Decode|Engine)" = "[^"]*"' | head -2; }
+    {
+        echo "== versions"; kextstat 2>/dev/null | grep -i irisxe | awk '{print $6, $7}'
+        echo "== before"; dec
+        echo "== CPU every 2 seconds (% of one core)"
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            ps -Ao %cpu,comm | grep -E "VTDecoder|QuickTime|WindowServer|kernel_task" | grep -v grep | awk '{c=$1; $1=""; n=$0; sub(".*/","",n); printf "%s%% %s | ", c, n} END {print ""}'
+            sleep 2
+        done
+        echo "== after"; dec
+    } 2>&1 | tee "$OUT"
+    chown "$U" "$OUT"
+    echo; echo "== done: send $OUT (in $(pwd))"
+    exit 0
+fi
 if ! sysctl -n debug.irisxe_video > /dev/null 2>&1; then
-    echo "IrisXeAccel is older than v0.70.0: run bash install-all.sh from this release, allow it in Privacy & Security, restart, run this again."
+    echo "IrisXeAccel is older than v0.70.7: run bash install-all.sh from this release, allow it in Privacy & Security, restart, run this again."
     exit 1
 fi
 U=$(stat -f %Su /dev/console)

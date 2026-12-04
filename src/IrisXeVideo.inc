@@ -147,9 +147,16 @@ IOReturn IrisXeProbe::vcsTest(char *rep, UInt32 repLen) {
 #define VDBOX0_CGCTL3F10    (VCS0 + 0x3F10)   // Wa_14011060649: IECPUNIT_CLKGATE_DIS (bit 22)
 #define GEN10_DFR_CHICKEN   0x9550            // Wa_14011059788: DFR_DISABLE (bit 9)
 
+static bool vcsIrqWanted() {              // v0.70.6: the interrupt wait only with boot-arg -irisxevcsirq (test first)
+    static int a = -1;
+    if (a < 0) a = PE_parse_boot_argn("-irisxevcsirq", nullptr, 0) ? 1 : 0;
+    return a == 1;
+}
 static UInt32 sVSeq, sVJobs, sVTimeouts, sVResets, sVResetFails, sVLastUs, sVMaxUs;
 static UInt64 sVTotalUs;
 static bool sVWaDone;
+static UInt32 sVIrqJobs, sVIrqWakes;      // v0.70.5: jobs waited for with the interrupt / woken by it
+static bool sVPoll;                       // v0.70.5: no VCS0 interrupt came: spin as before
 static char sVLast[400];
 
 bool IrisXeProbe::vcsPrepare() {
@@ -181,9 +188,11 @@ static void vcsNote(IrisXeProbe *p, const char *what) {
 }
 
 void IrisXeProbe::vcsPublish() {
-    char t[400];
-    snprintf(t, sizeof(t), "%u jobs, %u timeouts, %u VCS0 resets (%u failed) | last %u us, max %u us, average %llu us | %s",
-             sVJobs, sVTimeouts, sVResets, sVResetFails, sVLastUs, sVMaxUs, sVJobs ? sVTotalUs / sVJobs : 0ULL, sVLast);
+    char t[600];
+    snprintf(t, sizeof(t), "%u jobs, %u timeouts, %u VCS0 resets (%u failed) | last %u us, max %u us, average %llu us | "
+             "wait: %s, %u jobs by interrupt, %u woken by it, %u interrupts | %s",
+             sVJobs, sVTimeouts, sVResets, sVResetFails, sVLastUs, sVMaxUs, sVJobs ? sVTotalUs / sVJobs : 0ULL,
+             !vcsIrqWanted() ? "polling (default)" : sVPoll ? "polling (no interrupt came)" : "interrupt", sVIrqJobs, sVIrqWakes, (UInt32)sVcsIrqs, sVLast);
     setProperty("IrisXe-VideoEngine", t);
 }
 
@@ -237,6 +246,7 @@ int IrisXeProbe::vcsRunJob(UInt64 bbAddr, bool ppgtt, UInt32 timeoutMS, UInt32 *
     ring[t++] = V_GGTT_ADDR + V_HWSP * 4096 + HWSP_SEQ * 4;
     ring[t++] = 0;
     ring[t++] = seq;
+    if (vcsIrqWanted()) ring[t++] = MI_USER_INTERRUPT;         // v0.70.5: wakes the waiting thread
     while (t & 1) ring[t++] = MI_NOOP;
     regs[CTX_RING_HEAD] = 0;
     regs[CTX_RING_TAIL] = t * 4;
@@ -258,6 +268,7 @@ int IrisXeProbe::vcsRunJob(UInt64 bbAddr, bool ppgtt, UInt32 timeoutMS, UInt32 *
         sVWaDone = true;
     }
     WR(VCS0 + R_HWSTAM, 0xFFFFFFFF);
+    if (vcsIrqWanted()) WR(VCS0 + 0xa8, ~1u);                  // v0.70.5: RING_IMR: user interrupt unmasked
     WR(VCS0 + R_MODE_GEN7, MASKED_ON(1u << 3));               // GEN11_GFX_DISABLE_LEGACY_MODE
     WR(VCS0 + R_MI_MODE, MASKED_OFF(1u << 8));                // STOP_RING off
     WR(VCS0 + R_HWS_PGA, V_GGTT_ADDR + V_HWSP * 4096);
@@ -270,16 +281,33 @@ int IrisXeProbe::vcsRunJob(UInt64 bbAddr, bool ppgtt, UInt32 timeoutMS, UInt32 *
     WR(VCS0 + R_EL_SQ + 0, lo);
     WR(VCS0 + R_EL_SQ + 4, hi);
     WR(VCS0 + R_EL_CONTROL, 1);
-    // wait: spin the first 2 ms (most frames), then sleep in 1 ms steps
+    // wait. v0.70.5: sleep until the job-end interrupt (MI_USER_INTERRUPT above) - the thread uses no CPU while the
+    // video engine works. v0.70.4 and older spun the first 2 ms (most frames: a whole frame of CPU), then slept 1 ms
+    // steps. v0.70.6: only with boot-arg -irisxevcsirq; if no VCS0 interrupt arrives (first 30 jobs) the old spin is used.
     volatile UInt32 *done = vcsVA + V_HWSP * 1024 + HWSP_SEQ;
     UInt64 ns = 0;
     const UInt64 limit = (UInt64)(timeoutMS ? timeoutMS : 2000) * 1000000ULL;
+    const bool useIrq = vcsIrqWanted() && !sVPoll && gpuDoneLock && gpuIRQ && !gpuIrqStorm;
+    const UInt32 irq0 = sVcsIrqs;
     for (;;) {
         if (*done == seq) break;
         uint64_t tn; clock_get_uptime(&tn);
         absolutetime_to_nanoseconds(tn - t0, &ns);
         if (ns >= limit) break;
-        if (ns < 2000000ULL) IODelay(10); else IOSleep(1);
+        if (useIrq) {
+            IOLockLock(gpuDoneLock);
+            if (*done != seq) {
+                uint64_t dl; clock_interval_to_deadline(2, 1000000, &dl);      // 2 ms: a safety net only
+                AbsoluteTime adl; memcpy(&adl, &dl, sizeof(adl));
+                IOLockSleepDeadline(gpuDoneLock, &gpuDoneEvent, adl, 0 /* THREAD_UNINT */);
+            }
+            IOLockUnlock(gpuDoneLock);
+        } else if (ns < 2000000ULL) IODelay(10); else IOSleep(1);
+    }
+    if (useIrq) {
+        sVIrqJobs++;
+        if (sVcsIrqs != irq0) sVIrqWakes++;
+        if (sVIrqJobs >= 30 && !sVIrqWakes) { sVPoll = true; IOLog("IrisXeGPU: no video engine interrupts - waiting by polling\n"); }
     }
     bool ran = *done == seq;
     uint64_t t1; clock_get_uptime(&t1);
