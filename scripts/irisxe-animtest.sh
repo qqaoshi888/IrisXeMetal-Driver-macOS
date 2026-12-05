@@ -1,15 +1,15 @@
 #!/bin/bash
-# IrisXe animation test (v0.70.20). Measures how smooth window animations are and tests the next speed fixes, in one run.
-# It opens a Finder window and minimizes / restores it 6 times by itself (the Dock "genie" animation), four times:
-#   round 1: the current default (up to 16 draws per GPU job)
-#   round 2: WindowServer's draws of several render passes merged into one call (debug.irisxe_wsmerge=1)
-#   round 3: merged + queued GPU jobs: the next job waits behind the running one, no idle GPU (debug.irisxe_queue=1)
-#   round 4: merged + queued, up to 24 draws per GPU job (debug.irisxe_batch=24); everything put back afterwards
+# IrisXe animation test (v0.70.21). Measures how smooth window animations are and tests the next speed fix, in one run.
+# It opens a Finder window and minimizes / restores it 6 times by itself (the Dock "genie" animation), three times:
+#   round 1: the current default (debug.irisxe_lean=2)
+#   round 2: fixed base addresses - no GPU stop for a base change before every draw (debug.irisxe_lean=3)
+#   round 3: fixed base addresses + WindowServer's draws merged into bigger jobs (debug.irisxe_wsmerge=1)
+# Everything is put back afterwards.
 # For each round: frames per second, the GPU clock, a timeline of every step of the first 3 cycles (each GPU job,
 # copy, hand-over to the screen, screen refresh), and in round 1 where WindowServer spends its CPU time.
 #     sudo bash irisxe-animtest.sh
 # The first time, macOS asks "Terminal wants to control Finder" - click OK (needed to minimize the window).
-# Don't touch the mouse or keyboard while it runs (about 2 minutes).
+# Don't touch the mouse or keyboard while it runs (about 1-2 minutes).
 cd "$(dirname "$0")" || exit 1
 if [ "$(id -u)" != 0 ]; then echo "Run with sudo: sudo bash irisxe-animtest.sh"; exit 1; fi
 U=$(stat -f %Su /dev/console)
@@ -18,12 +18,20 @@ mkdir -p "$OUT"
 BATCH0=$(sysctl -n debug.irisxe_batch 2>/dev/null)
 MERGE0=$(sysctl -n debug.irisxe_wsmerge 2>/dev/null)
 QUEUE0=$(sysctl -n debug.irisxe_queue 2>/dev/null)
+LEAN0=$(sysctl -n debug.irisxe_lean 2>/dev/null)
 # the batch size and background completion switch on 90 s after boot: measure after that
 UP=$(( $(date +%s) - $(sysctl -n kern.boottime | sed -E 's/^[{] sec = ([0-9]+),.*/\1/') ))
-if [ "$UP" -lt 180 ]; then
-    echo "The Mac started $UP seconds ago. Waiting $((180 - UP)) seconds so the startup work is done..."
-    sleep $((180 - UP))
+if [ "$UP" -lt 300 ]; then
+    echo "The Mac started $UP seconds ago. Waiting $((300 - UP)) seconds so the startup work is done..."
+    sleep $((300 - UP))
 fi
+# v0.70.21: and until the Mac is quiet (the 5 Dec run had load 11 and was slower in every round): up to 3 minutes
+for i in $(seq 1 36); do
+    L=$(sysctl -n vm.loadavg | awk '{print int($2)}')
+    [ "$L" -lt 4 ] && break
+    [ "$i" = 1 ] && echo "The Mac is still busy (load $L). Waiting until it is quiet (up to 3 minutes)..."
+    sleep 5
+done
 WS=$(pgrep -x WindowServer | head -1)
 
 props() {
@@ -61,40 +69,38 @@ round() {   # $1 = number, $2 = name
 }
 
 { sw_vers; kextstat 2>/dev/null | grep -i irisxe | awk '{print $6, $7}'
-  echo "async $(sysctl -n debug.irisxe_async 2>/dev/null), wspipe $(sysctl -n debug.irisxe_wspipe 2>/dev/null), flush $(sysctl -n debug.irisxe_flush 2>/dev/null), lean $(sysctl -n debug.irisxe_lean 2>/dev/null), batch at start: $BATCH0, wsmerge at start: $MERGE0, queue at start: $QUEUE0, uptime: $(uptime)"
+  echo "async $(sysctl -n debug.irisxe_async 2>/dev/null), wspipe $(sysctl -n debug.irisxe_wspipe 2>/dev/null), flush $(sysctl -n debug.irisxe_flush 2>/dev/null), lean $(sysctl -n debug.irisxe_lean 2>/dev/null), batch at start: $BATCH0, wsmerge at start: $MERGE0, queue at start: $QUEUE0, lean at start: $LEAN0, load: $(sysctl -n vm.loadavg), uptime: $(uptime)"
   echo "display: $(system_profiler SPDisplaysDataType 2>/dev/null | grep -E 'Resolution|UI Looks' | tr -s ' ' | tr '\n' ' ')"; } > "$OUT/info.txt"
 
-echo "== round 1 of 4: the current default (don't touch anything)..."
+echo "== round 1 of 3: the current default (don't touch anything)..."
 sysctl debug.irisxe_wsmerge=0 > /dev/null 2>&1
 sysctl debug.irisxe_queue=0 > /dev/null 2>&1
+sysctl debug.irisxe_lean=2 > /dev/null 2>&1
 if [ -n "$WS" ]; then sample "$WS" 10 1 -mayDie -file "$OUT/windowserver-sample.txt" > /dev/null 2>&1 & fi
 SP=$!
 top -l 4 -s 3 -n 12 -o cpu -stats pid,command,cpu,threads > "$OUT/top.txt" &
 TP=$!
-round 1 "current default (batch $BATCH0, merge 0)"
+round 1 "current default (lean 2, batch $BATCH0, merge 0)"
 wait $SP $TP 2>/dev/null
 
-echo "== round 2 of 4: merged draw calls (don't touch anything)..."
+echo "== round 2 of 3: fixed base addresses (don't touch anything)..."
+sysctl debug.irisxe_lean=3 > /dev/null 2>&1
+round 2 "lean 3 (fixed bases), merge 0"
+echo "== round 3 of 3: fixed base addresses + merged draws (don't touch anything)..."
 sysctl debug.irisxe_wsmerge=1 > /dev/null 2>&1
-round 2 "merge 1, queue 0, batch $BATCH0"
-echo "== round 3 of 4: merged + queued GPU jobs (don't touch anything)..."
-sysctl debug.irisxe_queue=1 > /dev/null 2>&1
-round 3 "merge 1, queue 1, batch $BATCH0"
-echo "== round 4 of 4: merged + queued, bigger GPU jobs (don't touch anything)..."
-sysctl debug.irisxe_batch=24 > /dev/null 2>&1
-round 4 "merge 1, queue 1, batch 24"
-sysctl debug.irisxe_batch="${BATCH0:-16}" > /dev/null 2>&1
+round 3 "lean 3 (fixed bases), merge 1"
+sysctl debug.irisxe_lean="${LEAN0:-2}" > /dev/null 2>&1
 sysctl debug.irisxe_queue="${QUEUE0:-0}" > /dev/null 2>&1
 sysctl debug.irisxe_wsmerge="${MERGE0:-0}" > /dev/null 2>&1
-echo "batch put back to $(sysctl -n debug.irisxe_batch 2>/dev/null), queue to $(sysctl -n debug.irisxe_queue 2>/dev/null), wsmerge to $(sysctl -n debug.irisxe_wsmerge 2>/dev/null)" >> "$OUT/info.txt"
+echo "lean put back to $(sysctl -n debug.irisxe_lean 2>/dev/null), queue to $(sysctl -n debug.irisxe_queue 2>/dev/null), wsmerge to $(sysctl -n debug.irisxe_wsmerge 2>/dev/null)" >> "$OUT/info.txt"
 
 osa 'tell application "Finder" to close window 1' > /dev/null
 echo
 grep -E '^== ' "$OUT/results.txt" | while read -r l; do echo "$l"; done
 grep -oE 'moving: [^|]*' "$OUT/results.txt"
 echo
-read -r -p "Which round looked smoothest? (1 / 2 / 3 / 4 / same) " a; echo "smoothest round: $a" >> "$OUT/info.txt"
-read -r -p "Did you see line flashes, flicker or broken pictures? (no / round 2 / round 3 / round 4) " a; echo "problems: $a" >> "$OUT/info.txt"
+read -r -p "Which round looked smoothest? (1 / 2 / 3 / same) " a; echo "smoothest round: $a" >> "$OUT/info.txt"
+read -r -p "Did you see line flashes, flicker or broken pictures? (no / round 2 / round 3) " a; echo "problems: $a" >> "$OUT/info.txt"
 zip -qr "$OUT.zip" "$OUT"
 chown "$U" "$OUT.zip" 2>/dev/null
 echo "== done: send $(pwd)/$OUT.zip"

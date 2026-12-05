@@ -421,12 +421,12 @@ static int sysctlLean SYSCTL_HANDLER_ARGS {
     int v = gIrisXeLean;
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr) return err;
-    if (v < 0 || v > 2) return EINVAL;
+    if (v < 0 || v > 3) return EINVAL;
     gIrisXeLean = v;
     return 0;
 }
 SYSCTL_PROC(_debug, OID_AUTO, irisxe_lean, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlLean, "I",
-            "0: every draw stalls the GPU as before, 1: fewer stalls in a job's later draws, 2: also none after each draw");
+            "0: every draw stalls the GPU as before, 1: fewer stalls in a job's later draws, 2: also none after each draw, 3: 2 + fixed base addresses (no base change per draw, v0.70.21)");
 // v0.70.15: sudo sysctl debug.irisxe_wspipe=0/1 - WindowServer's draw jobs don't wait for each other (IrisXeAccelMachines)
 extern int gIrisXeWsPipe;
 static int sysctlWsPipe SYSCTL_HANDLER_ARGS {

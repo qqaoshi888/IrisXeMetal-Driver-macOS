@@ -55,6 +55,12 @@ static const UInt32 kTestPS16[] = {   // 9 instructions
 #define TESTPS8_VA   (RENDER_DYN_VA + 0x800)        // render page 18 (320 bytes used)
 #define TESTPS16_VA  (RENDER_DYN_VA + 0xA00)
 #define SLOT_VA(i)        (DRW_VA + 0x30000u + (UInt32)(i) * 0x4000u)     // GPU 0x20040000 + 16 KB each
+// v0.70.21: binding table pool: one 0x200-byte block per slot (index XE_SLOTS_ALL: the single-draw pages), laid
+// out like the slot's own binding tables (SRF_BTPS 0x0, SRF_BTVS 0x1a0). It is the surface state base of the
+// fixed-base draws; binding table entries hold the surface states' distance from it.
+#define BTP_VA            (DRW_VA + 0x10000u)                      // GPU 0x20020000, 8 pages
+#define BTP_PAGES         8
+#define BTP_BLOCK         0x200u
 #define TPL_SBA_SURF      89                                       // STATE_BASE_ADDRESS (2nd): surface base
 #define TPL_SBA_DYN       91                                       //                          dynamic base
 #define TPL_CLR_VB0       119                                      // clear template: vertex buffer addresses
@@ -63,6 +69,8 @@ static const UInt32 kTestPS16[] = {   // 9 instructions
 static bool mtlBatchTrimOK();                 // v0.56.8 (below)
 static bool sLeanOK;                          // v0.70.17 (below)
 static bool mtlLeanTemplateOK();
+static bool sFixedOK;                         // v0.70.21: fixed base addresses possible (below)
+static bool mtlFixedTemplateOK();
 static bool sBatchTrim = true;                // v0.56.8: boot-arg -irisxebatchfull: re-send everything (v0.56.7)
 #define RELOC_DRAW(t)  do { (t)[TPL_SBA_SURF] += delta; (t)[TPL_SBA_DYN] += delta; } while (0)
 
@@ -340,12 +348,25 @@ bool IrisXeProbe::gpuStart(IOPCIDevice *pci) {
         if (!slotVA[k] || !slotPhys[k] || seg < DRW_PAGES * 4096) { slotVA[k] = nullptr; OSSafeReleaseNULL(slotMem[k]); break; }
         for (UInt32 i = 0; i < DRW_PAGES * 1024; i++) slotVA[k][i] = 0;
     }
+    if (drwVA) {                                                // v0.70.21: binding table pool
+        static_assert((XE_SLOTS_ALL + 1) * BTP_BLOCK <= BTP_PAGES * 4096, "binding table pool size");
+        btpMem = IOBufferMemoryDescriptor::withOptions(
+            kIODirectionInOut | kIOMemoryPhysicallyContiguous | drawCache, BTP_PAGES * 4096, 4096);
+        if (btpMem) {
+            btpVA = (volatile UInt32 *)btpMem->getBytesNoCopy();
+            seg = 0;
+            btpPhys = btpMem->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
+            if (!btpVA || !btpPhys || seg < BTP_PAGES * 4096) { btpVA = nullptr; OSSafeReleaseNULL(btpMem); }
+            else for (UInt32 i = 0; i < BTP_PAGES * 1024; i++) btpVA[i] = 0;
+        }
+    }
     mtlBatchOK = drwVA && slotVA[XE_BATCH_SLOTS - 1] && mtlBatchTemplatesOK() && !PE_parse_boot_argn("-irisxenobatch", nullptr, 0);
     mtlQueueOK = mtlBatchOK && slotVA[XE_SLOTS_ALL - 1] && !PE_parse_boot_argn("-irisxenoqueue", nullptr, 0);   // v0.70.20
     if (drwVA && !PE_parse_boot_argn("-irisxenoshadow", nullptr, 0))      // v0.60.1
         for (UInt32 k = 0; k <= XE_BATCH_SLOTS; k++) mtlShadow[k] = (UInt32 *)IOMallocAligned(DRW_PAGES * 4096, 64);
     sBatchTrim = mtlBatchTrimOK() && !PE_parse_boot_argn("-irisxebatchfull", nullptr, 0);   // v0.56.8
     sLeanOK = mtlLeanTemplateOK();                                                         // v0.70.17
+    sFixedOK = sLeanOK && btpVA && mtlBatchOK && mtlFixedTemplateOK() && !PE_parse_boot_argn("-irisxenofixed", nullptr, 0);   // v0.70.21
     rcsOn = rcsVA && !PE_parse_boot_argn("-irisxenorcs", nullptr, 0);
     cptWanted = rcsOn && PE_parse_boot_argn("-irisxecompute", nullptr, 0);
 
@@ -479,6 +500,9 @@ void IrisXeProbe::gpuBuildTables() {
             for (UInt32 k = 0; k < sizeof(kDrawCCVP) / 4; k++) dy[DYN_CCVP / 4 + k] = kDrawCCVP[k];
         }
         static_assert(SLOT_VA(XE_SLOTS_ALL) <= CPT_GPU_VA + 0x200000, "batch slots in the 0x20000000 page table");
+        static_assert(BTP_VA + BTP_PAGES * 4096 <= SLOT_VA(0) && BTP_VA >= DRW_VA + DRW_PAGES * 4096, "binding table pool");
+        if (btpVA)                                              // v0.70.21: binding table pool
+            for (UInt32 k = 0; k < BTP_PAGES; k++) p64(pt, ((BTP_VA - (UInt32)CPT_GPU_VA) >> 12) + k, (btpPhys + (UInt64)k * 4096) | 3);
         for (UInt32 i = 0; i < XE_SLOTS_ALL; i++) {          // v0.49.0: batch slots, laid out as the draw pages
             if (!slotVA[i]) continue;
             UInt32 pte = (SLOT_VA(i) - (UInt32)CPT_GPU_VA) >> 12;
@@ -2028,6 +2052,45 @@ static void leanTrim(UInt32 *t, UInt32 level, bool later) {
     sLeanTrims++;
 }
 
+// v0.70.21: "fixed base addresses" (debug.irisxe_lean=3 = level 2 + this). Each draw changed both state base
+// addresses to its own slot (template dword 85, STATE_BASE_ADDRESS) and Gen12 requires a full stop of the GPU
+// around that: the PIPE_CONTROLs at 79 (flush, CS stall) and 107 (invalidate every state cache, CS stall). The
+// animation test (5 Dec) showed this per-draw cost dominating: ~20-40 us of GPU time per small draw, ~450 draws a
+// frame. Mesa (iris) sets the bases once per batch and points every draw at its state with offsets instead.
+// Here: the dynamic state base stays CPT_DSB and the draw's dynamic state pointers (blend, colour calc, both
+// viewports, scissor, PS / VS samplers, sampler border colours) get the slot's distance added; the surface state
+// base is the binding table pool (BTP_VA) - binding table pointers reach only 64 KB - with one block per slot
+// whose entries hold the distance of the slot's surface states. A job's first draw (and the first after a clear,
+// which sets its own bases) sends the fixed STATE_BASE_ADDRESS with its PIPE_CONTROLs; later draws leave out
+// dwords 79-112. Checked against the template at start (any difference: off).
+#define FX_BLEND   138
+#define FX_CC      142
+#define FX_SFVP    259
+#define FX_CCVP    261
+#define FX_SCISSOR 263
+#define FX_BTVS    293
+#define FX_BTPS    301
+#define FX_SAMPPS  303
+#define FX_FROM    79                                          // PIPE_CONTROL, STATE_BASE_ADDRESS, PIPE_CONTROL
+#define FX_TO      113
+static UInt64 sFixedDraws, sFixedSBASkipped;
+static bool sFixedNow, sFixedValid;                            // this call uses it / a fixed SBA is in effect in the job
+static bool mtlFixedTemplateOK() {
+    const UInt32 dyn = DRW_VA + DRW_DYN_OFF - (UInt32)CPT_DSB;
+    return (kDrawCmds[FX_BLEND - 1] >> 16) == 0x7824 && kDrawCmds[FX_BLEND] == ((dyn + DYN_BLEND) | 1) &&
+           (kDrawCmds[FX_CC - 1] >> 16) == 0x780e && kDrawCmds[FX_CC] == ((dyn + DYN_CC) | 1) &&
+           (kDrawCmds[FX_SFVP - 1] >> 16) == 0x7821 && kDrawCmds[FX_SFVP] == dyn + DYN_SFVP &&
+           (kDrawCmds[FX_CCVP - 1] >> 16) == 0x7823 && kDrawCmds[FX_CCVP] == dyn + DYN_CCVP &&
+           (kDrawCmds[FX_SCISSOR - 1] >> 16) == 0x780f && kDrawCmds[FX_SCISSOR] == dyn + DYN_SCISSOR &&
+           (kDrawCmds[FX_BTVS - 1] >> 16) == 0x7826 && kDrawCmds[FX_BTVS] == SRF_BTVS &&
+           (kDrawCmds[FX_BTPS - 1] >> 16) == 0x782a && kDrawCmds[FX_BTPS] == SRF_BTPS &&
+           (kDrawCmds[FX_SAMPPS - 1] >> 16) == 0x782f && kDrawCmds[FX_SAMPPS] == dyn + DYN_SAMP &&
+           (kDrawCmds[FX_FROM] >> 16) == 0x7a00 && (kDrawCmds[85] >> 16) == 0x6101 && (kDrawCmds[107] >> 16) == 0x7a00 &&
+           (kDrawCmds[FX_TO] >> 16) == 0x7900 && TPL_SBA_SURF > 85 && TPL_SBA_DYN < 107 &&
+           SRF_BTVS + 4 * 8 <= BTP_BLOCK && SRF_BTPS + 4 * 24 <= SRF_BTCLR &&
+           (XE_SLOTS_ALL + 1) * BTP_BLOCK + SRF_BTVS + 32 <= 0x10000;   // pointers reach 64 KB
+}
+
 // v0.34.0: the depth / stencil buffer packets of a draw (PFX RD) or a clear (RC) template;
 // writes: depth write / stencil write enable
 #define DS_BUFFERS(c, PFX, ds, dwrite, swrite) do {                                                      \
@@ -2143,6 +2206,12 @@ int IrisXeProbe::mtlBuildDraw(const XeDrawDesc *d, volatile UInt32 *base, UInt32
     volatile UInt32 *dy = base + DRW_DYN_OFF / 4, *sf = base + DRW_SURF_OFF / 4;
     const UInt32 dynVA = baseVA + DRW_DYN_OFF;                 // absolute addresses: this slot
     const UInt32 relDyn = DRW_VA + DRW_DYN_OFF;                // offsets from the dynamic state base (moved with the slot)
+    // v0.70.21: fixed base addresses (sFixedNow): offsets from CPT_DSB to this slot, binding tables in the pool
+    const bool fixed = sFixedNow;
+    const UInt32 btIdx = baseVA == DRW_VA ? (UInt32)XE_SLOTS_ALL : (baseVA - SLOT_VA(0)) / 0x4000u;
+    volatile UInt32 *bp = fixed ? btpVA + btIdx * (BTP_BLOCK / 4) : nullptr;
+    const UInt32 sBias = baseVA + DRW_SURF_OFF - BTP_VA;       // pool -> this slot's surface states
+    const UInt32 dynRel = fixed ? dynVA : relDyn;
     for (UInt32 k = 0; k < 24; k++) {                          // surface states: RT 0..7, textures 8..23 (v0.51.8: 8..15 before)
         const XeTexDesc none = {};
         const XeTexDesc *t = k < 8 ? (k < d->nrt ? (const XeTexDesc *)&d->rt[k] : &none)
@@ -2156,6 +2225,7 @@ int IrisXeProbe::mtlBuildDraw(const XeDrawDesc *d, volatile UInt32 *base, UInt32
             sf[ssAt / 4 + 1] = (sf[ssAt / 4 + 1] & 0x81FFFFFFu) | ((mtlPSTest == 3 ? 61u : 60u) << 25);
         else packSurfaceState(sf + ssAt / 4, *t, (t->pad & TEX_ONELEVEL) ? 0 : texLevels(*t) - 1 - base, base);
         sf[SRF_BTPS / 4 + k] = ssAt;
+        if (bp) bp[SRF_BTPS / 4 + k] = ssAt + sBias;           // v0.70.21
         if (k < 8) sf[SRF_BTCLR / 4 + 8 * k] = SRF_SS + 64 * k;
         if (k < 8) { for (UInt32 c = 0; c < 4; c++) dy[(DYN_CLEAR + 32 * k) / 4 + c] = d->clear[k][c]; }
     }
@@ -2165,13 +2235,14 @@ int IrisXeProbe::mtlBuildDraw(const XeDrawDesc *d, volatile UInt32 *base, UInt32
         UInt32 base = (t->pad >> 8) & 0xFF;
         packSurfaceState(sf + (SRF_SSVS + 64 * k) / 4, *t, (t->pad & TEX_ONELEVEL) ? 0 : texLevels(*t) - 1 - base, base);
         sf[SRF_BTVS / 4 + k] = SRF_SSVS + 64 * k;
+        if (bp) bp[SRF_BTVS / 4 + k] = SRF_SSVS + 64 * k + sBias;   // v0.70.21
         XeSampDesc sm = draw && k < d->nvsamp ? *(const XeSampDesc *)&d->vsamp[k] : XeSampDesc{};
-        packSamplerState(dy + (DYN_SAMPVS + 16 * k) / 4, sm, (UInt32)(relDyn + DYN_BORDER - CPT_DSB));
+        packSamplerState(dy + (DYN_SAMPVS + 16 * k) / 4, sm, (UInt32)(dynRel + DYN_BORDER - CPT_DSB));
     }
     for (UInt32 k = 0; k < 16; k++) dy[DYN_BORDER / 4 + k] = 0;
     for (UInt32 k = 0; k < 8; k++) {
         XeSampDesc sm = draw && k < d->nsamp ? *(const XeSampDesc *)&d->samp[k] : XeSampDesc{};
-        packSamplerState(dy + (DYN_SAMP + 16 * k) / 4, sm, (UInt32)(relDyn + DYN_BORDER - CPT_DSB));
+        packSamplerState(dy + (DYN_SAMP + 16 * k) / 4, sm, (UInt32)(dynRel + DYN_BORDER - CPT_DSB));
     }
     for (UInt32 k = 0; k < 16; k++) {                          // v0.51.8: 16 buffer addresses per stage
         dy[DYN_PUSHVS / 4 + k] = draw ? d->vsBuf[k] : 0;
@@ -2236,6 +2307,7 @@ int IrisXeProbe::mtlBuildDraw(const XeDrawDesc *d, volatile UInt32 *base, UInt32
         UInt32 *c = sDrawBuf + n;
         for (UInt32 i = 0; i < sizeof(kClearCmds) / 4; i++) c[i] = kClearCmds[i];
         RELOC_CLEAR(c);
+        sFixedValid = false;                                    // v0.70.21: the clear sets its own bases
         DP(c, 0, RC_RECT_XMAX, d->width - 1);
         DP(c, 0, RC_RECT_YMAX, d->height - 1);
         // address / offset fields hold the address itself: value << shift must give it back (>> shift here)
@@ -2251,6 +2323,7 @@ int IrisXeProbe::mtlBuildDraw(const XeDrawDesc *d, volatile UInt32 *base, UInt32
         UInt32 *c = sDrawBuf + n;
         for (UInt32 i = 0; i < sizeof(kClearCmds) / 4; i++) c[i] = kClearCmds[i];
         RELOC_CLEAR(c);
+        sFixedValid = false;                                    // v0.70.21
         DP(c, 0, RC_RECT_XMAX, d->width - 1);
         DP(c, 0, RC_RECT_YMAX, d->height - 1);
         DP(c, 0, RC_CPS_ADDR, (dynVA + DYN_CLEAR) >> 5);
@@ -2276,6 +2349,17 @@ int IrisXeProbe::mtlBuildDraw(const XeDrawDesc *d, volatile UInt32 *base, UInt32
         for (UInt32 i = 0; i < sizeof(kDrawCmds) / 4; i++) t[i] = kDrawCmds[i];
         leanTrim(t, mtlLean, sJobHasTemplate && sBatchTrim);   // v0.70.17 (before trimRepeat marks the job)
         RELOC_DRAW(t);
+        if (fixed) {                                            // v0.70.21: fixed bases, pointers to this slot
+            t[TPL_SBA_SURF] = BTP_VA | (kDrawCmds[TPL_SBA_SURF] & 0xFFF);
+            t[TPL_SBA_DYN] = kDrawCmds[TPL_SBA_DYN];
+            t[FX_BLEND] += delta; t[FX_CC] += delta; t[FX_SFVP] += delta; t[FX_CCVP] += delta;
+            t[FX_SCISSOR] += delta; t[FX_SAMPPS] += delta;
+            t[FX_BTVS] = btIdx * BTP_BLOCK + SRF_BTVS;
+            t[FX_BTPS] = btIdx * BTP_BLOCK + SRF_BTPS;
+            if (sFixedValid) { for (UInt32 k = FX_FROM; k < FX_TO; k++) t[k] = 0; sFixedSBASkipped++; }   // MI_NOOP
+            sFixedValid = true;
+            sFixedDraws++;
+        }
         DP(t, 0, RD_RECT_XMAX, d->width - 1);
         DP(t, 0, RD_RECT_YMAX, d->height - 1);
         if (d->sysValues & 1) { DP(t, 0, RD_SGVS_VID_EN, 1); DP(t, 0, RD_SGVS_VID_COMP, 0); DP(t, 0, RD_SGVS_VID_ELEM, d->sysSlot); }
@@ -2431,7 +2515,7 @@ int IrisXeProbe::mtlBuildDraw(const XeDrawDesc *d, volatile UInt32 *base, UInt32
         }
         if (d->nvsamp) {                                       // v0.47.0: 3DSTATE_SAMPLER_STATE_POINTERS_VS
             c[m++] = 0x782B0000;
-            c[m++] = (UInt32)(relDyn + DYN_SAMPVS - CPT_DSB);
+            c[m++] = (UInt32)(dynRel + DYN_SAMPVS - CPT_DSB);
         }
         for (UInt32 i = D_AT_INST; i < sizeof(kDrawCmds) / 4; i++) c[m++] = t[i];
         n += m;
@@ -2606,6 +2690,7 @@ int IrisXeProbe::mtlRunDraw3D(const XeSpaceArgs *a, UInt32 *seqOut) {
         }
         UInt32 n = mtlDrawPrologue();
         sJobHasTemplate = false;                                 // v0.56.8: a new job
+        sFixedValid = false;                                     // v0.70.21: its first draw sends the bases
         const UInt32 nPrologue = n, first = i;
         UInt32 drawsHere = 0, clearsHere = 0;
         UInt32 maxSlots = mtlBatchSlots >= 1 && mtlBatchSlots <= XE_BATCH_SLOTS ? mtlBatchSlots : XE_BATCH_SLOTS;
@@ -2614,6 +2699,7 @@ int IrisXeProbe::mtlRunDraw3D(const XeSpaceArgs *a, UInt32 *seqOut) {
         const bool smart = (a->tpg & 2) != 0;               // v0.63.1: debug.irisxe_flush=1
         mtlPSTest = (a->tpg >> 2) & 7;                       // v0.63.2: debug.irisxe_pstest (the test program only)
         mtlLean = (a->tpg >> 16) & 3;                        // v0.70.17: debug.irisxe_lean
+        sFixedNow = sFixedOK && mtlLean == 3;                // v0.70.21: level 3 = 2 + fixed base addresses
         sWrN = 0; sRdN = 0;
         for (UInt32 slot = 0; i < cnt && slot < maxSlots; slot++) {
             const XeDrawDesc *d = &ds[i];
@@ -2862,12 +2948,14 @@ int IrisXeProbe::mtlJobFinished(UInt32 seq, uint64_t tIn, uint64_t t0_, uint64_t
         phAdd(PH_STATS, phNs(tWoke, te));
         if (++sPhJobs >= 200) {
             static const char *nm[PH_N] = { "check", "build", "copy", "submit", "gpu", "wake", "stats" };
-            char t[700]; size_t o = snprintf(t, sizeof(t), "last %u jobs, per job (avg / max us):", sPhJobs);
+            char t[1000]; size_t o = snprintf(t, sizeof(t), "last %u jobs, per job (avg / max us):", sPhJobs);
             for (int k = 0; k < PH_N && o < sizeof(t); k++)
                 o += snprintf(t + o, sizeof(t) - o, " %s %llu / %llu%s", nm[k], sPh[k] / sPhJobs / 1000, sPhMax[k] / 1000, k + 1 < PH_N ? "," : "");
             if (o < sizeof(t)) o += snprintf(t + o, sizeof(t) - o, " | state copies %s", mtlShadow[0] ? "on" : "off (-irisxenoshadow)");
             if (o < sizeof(t)) o += snprintf(t + o, sizeof(t) - o, " | v0.63.1 flushes between draws: %llu skipped, %llu needed", sFlushSkipped, sFlushDone);
             if (o < sizeof(t)) o += snprintf(t + o, sizeof(t) - o, " | v0.70.17 lean %u (%s): %llu draws", mtlLean, sLeanOK ? "template ok" : "template differs - off", sLeanTrims);
+            if (o < sizeof(t)) o += snprintf(t + o, sizeof(t) - o, " | v0.70.21 fixed bases %s: %llu draws, %llu without their own base change",
+                                             !sFixedOK ? "unavailable" : sFixedNow ? "on" : "off (lean 3 turns it on)", sFixedDraws, sFixedSBASkipped);
             if (o < sizeof(t)) snprintf(t + o, sizeof(t) - o, " | v0.68.37 job end seen by spinning: %llu, slept: %llu", sSpinHits, sSpinMiss);
             setProperty("IrisXe-DrawPhases", t);
             mtlQueuePublish();                                  // v0.70.20

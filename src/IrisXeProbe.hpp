@@ -110,6 +110,11 @@ public:
     UInt32   mtlBatchSlots = 4;                       // v0.49.3: IrisXe-BatchCfg (v0.57.0: 4 by default; 6+ hung the GPU)
     bool     mtlBatchBarrier = true;
     volatile UInt32 *drwVA = nullptr;
+    // v0.70.21: binding tables of all draws in one pool (GPU VA BTP_VA), so one surface state base serves a whole
+    // job: binding table pointers reach only 64 KB from it (debug.irisxe_lean=3, "fixed base addresses")
+    IOBufferMemoryDescriptor *btpMem = nullptr;
+    volatile UInt32 *btpVA = nullptr;
+    UInt64   btpPhys = 0;
     UInt64   drwPhys = 0;
     bool     rcsOn = false, rcsCtxFresh = true, rcsFirstDone = false;
     UInt32   rcsRingTail = 0, rcsSeqSubmitted = 0, rcsSeqDone = 0, rcsPCSent = 0, rcsPCOK = 0;
