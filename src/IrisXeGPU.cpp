@@ -228,6 +228,8 @@ static const UInt32 kWaRegs[][2] = {
 };
 static UInt32 sFFThreadMode;                         // GEN7_FF_THREAD_MODE (0x20a0) | FF_TESSELATION_DOP_GATE_DISABLE (Wa_1407928979)
 static bool sLastJobIsDraw;
+static UInt32 sQBuf[R_RING_BYTES / 4 / 2];       // v0.70.20: the kept (queued) draw job (rcsQPend)
+static bool sQueueNow;                            // v0.70.20: the draw call being run uses the queue (tpg bit 18)
 #define GGTT_BASE           0x800000
 #define GFX_FLSH_CNTL       0x101008
 #define FB_GPU_VA           0x30000000ULL        // v0.49.2: was 0x10000000, now above the Metal range
@@ -328,7 +330,7 @@ bool IrisXeProbe::gpuStart(IOPCIDevice *pci) {
         else for (UInt32 i = 0; i < DRW_PAGES * 1024; i++) drwVA[i] = 0;
     }
     // v0.49.0: batching: a copy of the draw state pages per draw of a job (GPU VA SLOT_VA(i))
-    for (UInt32 k = 0; k < XE_BATCH_SLOTS && drwVA; k++) {
+    for (UInt32 k = 0; k < XE_SLOTS_ALL && drwVA; k++) {     // v0.70.20: two sets (XE_SLOT_GROUPS)
         slotMem[k] = IOBufferMemoryDescriptor::withOptions(
             kIODirectionInOut | kIOMemoryPhysicallyContiguous | drawCache, DRW_PAGES * 4096, 4096);
         if (!slotMem[k]) break;
@@ -339,6 +341,7 @@ bool IrisXeProbe::gpuStart(IOPCIDevice *pci) {
         for (UInt32 i = 0; i < DRW_PAGES * 1024; i++) slotVA[k][i] = 0;
     }
     mtlBatchOK = drwVA && slotVA[XE_BATCH_SLOTS - 1] && mtlBatchTemplatesOK() && !PE_parse_boot_argn("-irisxenobatch", nullptr, 0);
+    mtlQueueOK = mtlBatchOK && slotVA[XE_SLOTS_ALL - 1] && !PE_parse_boot_argn("-irisxenoqueue", nullptr, 0);   // v0.70.20
     if (drwVA && !PE_parse_boot_argn("-irisxenoshadow", nullptr, 0))      // v0.60.1
         for (UInt32 k = 0; k <= XE_BATCH_SLOTS; k++) mtlShadow[k] = (UInt32 *)IOMallocAligned(DRW_PAGES * 4096, 64);
     sBatchTrim = mtlBatchTrimOK() && !PE_parse_boot_argn("-irisxebatchfull", nullptr, 0);   // v0.56.8
@@ -475,8 +478,8 @@ void IrisXeProbe::gpuBuildTables() {
             for (UInt32 k = 0; k < sizeof(kDrawBlend) / 4; k++) dy[DYN_BLEND / 4 + k] = dy[DYN_BLENDCLR / 4 + k] = kDrawBlend[k];
             for (UInt32 k = 0; k < sizeof(kDrawCCVP) / 4; k++) dy[DYN_CCVP / 4 + k] = kDrawCCVP[k];
         }
-        static_assert(SLOT_VA(XE_BATCH_SLOTS) <= CPT_GPU_VA + 0x200000, "batch slots in the 0x20000000 page table");
-        for (UInt32 i = 0; i < XE_BATCH_SLOTS; i++) {          // v0.49.0: batch slots, laid out as the draw pages
+        static_assert(SLOT_VA(XE_SLOTS_ALL) <= CPT_GPU_VA + 0x200000, "batch slots in the 0x20000000 page table");
+        for (UInt32 i = 0; i < XE_SLOTS_ALL; i++) {          // v0.49.0: batch slots, laid out as the draw pages
             if (!slotVA[i]) continue;
             UInt32 pte = (SLOT_VA(i) - (UInt32)CPT_GPU_VA) >> 12;
             for (UInt32 k = 0; k < DRW_PAGES; k++) p64(pt, pte + k, (slotPhys[i] + (UInt64)k * 4096) | 3);
@@ -989,6 +992,10 @@ void IrisXeProbe::gpuCheckDone(bool viaIRQ) {
         cptSent = true;
         gpuSubmit(kComputeCmds, sizeof(kComputeCmds) / 4, true);
         cptPending = true;
+    } else if (render && rcsQPend) {                       // v0.70.20: the queued draw job, at once
+        rcsQPend = false;
+        if (gpuSubmit(sQBuf, rcsQN, true)) { rcsQKicks++; sLastJobIsDraw = true; }
+        else { rcsQFails++; gpuTimer->setTimeoutMS(HEARTBEAT_MS); }
     } else gpuTimer->setTimeoutMS(HEARTBEAT_MS);
     gpuStatus(nullptr);
 }
@@ -1044,6 +1051,7 @@ void IrisXeProbe::gpuTimerFired(OSObject *owner, IOTimerEventSource *sender) {
         if (self->gpuBusyMS >= JOB_TIMEOUT_MS) {           // GPU did not finish: stop using it
             self->gpuHung = true;
             self->gpuBusy = false;
+            self->rcsQPend = false;                         // v0.70.20: a queued job never starts
             volatile UInt8 *gpuMMIO = self->gpuMMIO;
             char s[96];
             UInt32 eb = self->gpuBusyRender ? RCS : BCS;
@@ -1169,6 +1177,7 @@ bool IrisXeProbe::gpuResetGated() {
     if (!ok) { gpuResetFails++; gpuStatus("HUNG (GPU reset failed)"); return false; }
     // everything after a reset is like after a wake: fresh rings, contexts, page tables, registers
     gpuBusy = false;
+    rcsQPend = false;                                           // v0.70.20
     gpuBusyMS = 0;
     gpuBuildTables();
     rcsSeqDone = rcsSeqSubmitted; gpuSeqDone = gpuSeqSubmitted;  // nothing is running any more
@@ -1205,6 +1214,7 @@ IOReturn IrisXeProbe::gpuSleepGated() {
     // let a running job finish (max 100 ms)
     for (UInt32 t = 0; gpuBusy && t < 100; t++) { IODelay(1000); gpuCheckDone(false); }
     if (gpuBusy) { gpuBusy = false; gpuForcewake(false); }
+    rcsQPend = false;                                          // v0.70.20
     WR(GFX_MSTR_IRQ, 0);
     gpuUp = false;
     gpuWasUp = true;
@@ -1446,6 +1456,38 @@ bool IrisXeProbe::mtlSwitchSpace(UInt32 space, int *err) {
     IOLockUnlock(mtlLock);
     if (!exists) *err = -5;
     return exists;
+}
+
+// v0.70.20: like mtlTrySubmitRenderGated, but a job that comes while a render job runs is kept and started by the
+// job-end handler (gpuCheckDone). Its seq is known now: nothing else can start a render job before it, because
+// every other submit sees gpuBusy until the kept job ran (rcsQPend implies gpuBusy). Not during the start-up tests
+// (they are started by the job-end handler too), not behind a blitter job, at most one kept job.
+IOReturn IrisXeProbe::mtlTryQueueRenderGated(OSObject *owner, void *cmds, void *count, void *seqOut, void *) {
+    IrisXeProbe *me = (IrisXeProbe *)owner;
+    UInt32 n = (UInt32)(uintptr_t)count;
+    if (!me->gpuBusy) {
+        if (!me->gpuSubmit((const UInt32 *)cmds, n, true)) return kIOReturnError;
+        *(UInt32 *)seqOut = me->rcsSeqSubmitted;
+        return kIOReturnSuccess;
+    }
+    if (me->rcsQPend || !me->gpuBusyRender || me->gpuHung || !me->gpuUp || me->gpuDemoLeft ||
+        (me->rcsOn && !me->rcsFirstDone) || (me->rcsOn && me->cptWanted && !me->cptSent) ||
+        n + 6 >= R_RING_BYTES / 4 / 2) { me->rcsQBusy++; return kIOReturnBusy; }
+    memcpy(sQBuf, cmds, n * 4);
+    me->rcsQN = n;
+    me->rcsQPend = true;
+    me->rcsQueued++;
+    *(UInt32 *)seqOut = me->rcsSeqSubmitted + 1;
+    return kIOReturnSuccess;
+}
+
+void IrisXeProbe::mtlQueuePublish() {
+    char t[300];
+    snprintf(t, sizeof(t), "%s | %llu jobs kept while the GPU was busy and started by the job end (%llu started, %llu failed), "
+             "%llu times the GPU was busy with one already kept | %llu jobs left running without waiting, %llu waits for a slot set",
+             !mtlQueueOK ? "off (no second slot set or -irisxenoqueue)" : sQueueNow ? "on" : "available, off (debug.irisxe_queue=0)",
+             rcsQueued, rcsQKicks, rcsQFails, rcsQBusy, mtlOverlaps, mtlGroupWaits);
+    setProperty("IrisXe-Queue", t);
 }
 
 IOReturn IrisXeProbe::mtlTrySubmitRenderGated(OSObject *owner, void *cmds, void *count, void *seqOut, void *) {
@@ -2542,8 +2584,26 @@ int IrisXeProbe::mtlRunDraw3D(const XeSpaceArgs *a, UInt32 *seqOut) {
     // and some big 4-draw jobs too). At most half the ring, the restart point is always behind the job's end.
     const UInt32 capRing = R_RING_BYTES / 4 / 2 - 64, capBuf = sizeof(sDrawBuf) / 4 - 32;
     const UInt32 cap = capRing < capBuf ? capRing : capBuf;     // room for the epilogue
+    // v0.70.20: debug.irisxe_queue (tpg bit 18): every job of the call in one of two slot sets, in turn; a job is
+    // built while the one before still runs, and waits only for the job that used its set last
+    sQueueNow = mtlQueueOK && (a->tpg & (1u << 18));
     UInt32 i = 0;
     while (i < cnt) {
+        UInt32 grp = 0;
+        if (sQueueNow) {
+            grp = mtlGroup; mtlGroup = (mtlGroup + 1) % XE_SLOT_GROUPS;
+            UInt32 gs = mtlGroupSeq[grp];
+            if (gs && (SInt32)(rcsSeqDone - gs) < 0) {
+                mtlGroupWaits++;
+                uint64_t g0; clock_get_uptime(&g0);
+                UInt32 w = 0, r0 = gpuResets, tmo = a->timeoutMS ? a->timeoutMS : 2000;
+                while ((SInt32)(rcsSeqDone - gs) < 0) {
+                    if (gpuResets != r0) return -9;
+                    if (w >= tmo) { mtlDrawFails++; return -3; }
+                    w = gpuWait(true, gs, g0);
+                }
+            }
+        }
         UInt32 n = mtlDrawPrologue();
         sJobHasTemplate = false;                                 // v0.56.8: a new job
         const UInt32 nPrologue = n, first = i;
@@ -2557,9 +2617,9 @@ int IrisXeProbe::mtlRunDraw3D(const XeSpaceArgs *a, UInt32 *seqOut) {
         sWrN = 0; sRdN = 0;
         for (UInt32 slot = 0; i < cnt && slot < maxSlots; slot++) {
             const XeDrawDesc *d = &ds[i];
-            bool alone = cnt == 1;
-            volatile UInt32 *base = alone ? drwVA : slotVA[slot];
-            UInt32 baseVA = alone ? DRW_VA : SLOT_VA(slot);
+            bool alone = cnt == 1 && !sQueueNow;                  // v0.70.20: queued jobs always use their slot set
+            volatile UInt32 *base = alone ? drwVA : slotVA[grp * XE_BATCH_SLOTS + slot];
+            UInt32 baseVA = alone ? DRW_VA : SLOT_VA(grp * XE_BATCH_SLOTS + slot);
             if (!base) return -6;
             // v0.60.1: build into the cached copy, then copy it to the slot (no reads from write-combining memory)
             const UInt32 shi = alone ? XE_BATCH_SLOTS : slot;
@@ -2619,9 +2679,11 @@ int IrisXeProbe::mtlRunDraw3D(const XeSpaceArgs *a, UInt32 *seqOut) {
             copyNs = 0;
         }
         // v0.63.0: only the call's last job may be left running (the jobs before it share the state slots)
-        bool async = (a->tpg & 1) && i >= cnt;
+        // v0.70.20: with the queue every job of an asynchronous call (they use the slot sets in turn)
+        bool async = (a->tpg & 1) && (i >= cnt || sQueueNow);
         int r = mtlSubmitDrawJob(a, seqOut, n, tIn, i - first, drawsHere, clearsHere, &ds[first], async);
         if (r) return r;
+        if (sQueueNow && seqOut) mtlGroupSeq[grp] = *seqOut;
         clock_get_uptime(&tIn);
         tPh = tIn;
     }
@@ -2634,7 +2696,8 @@ int IrisXeProbe::mtlSubmitDrawJob(const XeSpaceArgs *a, UInt32 *seqOut, UInt32 n
     UInt32 resets0 = gpuResets;                                  // v0.44.0
     uint64_t t0_; clock_get_uptime(&t0_);
     for (;;) {
-        IOReturn r = gpuWL->runAction(&IrisXeProbe::mtlTrySubmitRenderGated, this, sDrawBuf, (void *)(uintptr_t)n, &seq);
+        IOReturn r = gpuWL->runAction(sQueueNow ? &IrisXeProbe::mtlTryQueueRenderGated : &IrisXeProbe::mtlTrySubmitRenderGated,
+                                      this, sDrawBuf, (void *)(uintptr_t)n, &seq);
         if (r == kIOReturnSuccess) break;
         if (r != kIOReturnBusy || waited >= timeoutMS) { mtlDrawFails++; return -2; }
         waited = gpuWait(false, 0, t0_);          // v0.45.0: wake on the next job end
@@ -2642,6 +2705,7 @@ int IrisXeProbe::mtlSubmitDrawJob(const XeSpaceArgs *a, UInt32 *seqOut, UInt32 n
     uint64_t tSub; clock_get_uptime(&tSub);                   // v0.60.1
     if (seqOut) *seqOut = seq;
     if (async) {                                                // v0.63.0: left running; finished by mtlFinishAsync
+        if (mtlAsyncPend) mtlRetireAsync();                     // v0.70.20: the one before (queue): no statistics
         if (!mtlAsyncDesc) mtlAsyncDesc = IOMalloc(sizeof(XeDrawDesc));
         if (mtlAsyncDesc) memcpy(mtlAsyncDesc, d, sizeof(XeDrawDesc));
         mtlAsyncPend = true; mtlAsyncSeq = seq; mtlAsyncN = n; mtlAsyncND = nd; mtlAsyncDraws = drawsHere;
@@ -2655,7 +2719,23 @@ int IrisXeProbe::mtlSubmitDrawJob(const XeSpaceArgs *a, UInt32 *seqOut, UInt32 n
 
 // v0.63.0: an asynchronous job (mtlJobLock held): wait for its end, then its statistics. Called before anything
 // else uses the render engine, the draw state slots or the page tables.
+// v0.70.20: the queue leaves jobs running without their statistics (mtlRetireAsync); whoever needs the GPU idle
+// waits for the newest of them too
+void IrisXeProbe::mtlRetireAsync() {
+    if (!mtlAsyncPend) return;
+    mtlAsyncPend = false;
+    if (!mtlRetiredSeq || (SInt32)(mtlAsyncSeq - mtlRetiredSeq) > 0) mtlRetiredSeq = mtlAsyncSeq;
+    mtlLastSeq = mtlAsyncSeq; mtlLastRender = true; mtlLastDone = false;
+    mtlOverlaps++;
+    if ((mtlOverlaps & 255) == 1) mtlQueuePublish();
+}
 int IrisXeProbe::mtlFinishAsync() {
+    if (mtlRetiredSeq) {
+        UInt32 rs = mtlRetiredSeq, r0 = gpuResets, w = 0;
+        uint64_t t0; clock_get_uptime(&t0);
+        while ((SInt32)(rcsSeqDone - rs) < 0 && gpuResets == r0 && w < 2000) w = gpuWait(true, rs, t0);
+        mtlRetiredSeq = 0;
+    }
     if (!mtlAsyncPend) return 0;
     mtlAsyncPend = false;
     if ((SInt32)(rcsSeqDone - mtlAsyncSeq) < 0) mtlAsyncLate++;
@@ -2790,6 +2870,7 @@ int IrisXeProbe::mtlJobFinished(UInt32 seq, uint64_t tIn, uint64_t t0_, uint64_t
             if (o < sizeof(t)) o += snprintf(t + o, sizeof(t) - o, " | v0.70.17 lean %u (%s): %llu draws", mtlLean, sLeanOK ? "template ok" : "template differs - off", sLeanTrims);
             if (o < sizeof(t)) snprintf(t + o, sizeof(t) - o, " | v0.68.37 job end seen by spinning: %llu, slept: %llu", sSpinHits, sSpinMiss);
             setProperty("IrisXe-DrawPhases", t);
+            mtlQueuePublish();                                  // v0.70.20
             for (int k = 0; k < PH_N; k++) sPh[k] = sPhMax[k] = 0;
             sPhJobs = 0;
         }
@@ -2988,7 +3069,10 @@ IOReturn IrisXeProbe::mtlSpaceOp(UInt32 op, void *argp) {
     case kXeSpaceRun:
     case kXeSpaceDraw:
     case kXeSpaceCompute: {
-        IOLockLock(mtlJobLock); mtlFinishAsync();
+        IOLockLock(mtlJobLock);
+        // v0.70.20: queued draws of the same space go on behind the running job (their slot sets keep them apart)
+        if (op == kXeSpaceDraw && mtlQueueOK && (a->tpg & (1u << 18)) && mtlCur == a->space && !gpuHung) mtlRetireAsync();
+        else mtlFinishAsync();
         int err = 0;
         if (!mtlSwitchSpace(a->space, &err)) {
             IOLockUnlock(mtlJobLock);
