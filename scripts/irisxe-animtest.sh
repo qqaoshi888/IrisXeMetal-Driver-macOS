@@ -1,5 +1,5 @@
 #!/bin/bash
-# IrisXe animation test (v0.70.21). Measures how smooth window animations are and tests the next speed fix, in one run.
+# IrisXe animation test (v0.70.22). Measures how smooth window animations are and tests the next speed fix, in one run.
 # It opens a Finder window and minimizes / restores it 6 times by itself (the Dock "genie" animation), three times:
 #   round 1: the current default (debug.irisxe_lean=2)
 #   round 2: fixed base addresses - no GPU stop for a base change before every draw (debug.irisxe_lean=3)

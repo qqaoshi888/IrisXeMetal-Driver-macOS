@@ -71,6 +71,8 @@ static bool sLeanOK;                          // v0.70.17 (below)
 static bool mtlLeanTemplateOK();
 static bool sFixedOK;                         // v0.70.21: fixed base addresses possible (below)
 static bool mtlFixedTemplateOK();
+static bool sFixedNow, sFixedValid;           // v0.70.21: this call uses it / a fixed SBA is in effect in the job
+static UInt32 sFixedOffAfterHang;             // v0.70.22: switched off by a GPU reset during a fixed-base job
 static bool sBatchTrim = true;                // v0.56.8: boot-arg -irisxebatchfull: re-send everything (v0.56.7)
 #define RELOC_DRAW(t)  do { (t)[TPL_SBA_SURF] += delta; (t)[TPL_SBA_DYN] += delta; } while (0)
 
@@ -1200,6 +1202,7 @@ bool IrisXeProbe::gpuResetGated() {
     gpuResets++;
     if (!ok) { gpuResetFails++; gpuStatus("HUNG (GPU reset failed)"); return false; }
     // everything after a reset is like after a wake: fresh rings, contexts, page tables, registers
+    if (sFixedNow && sFixedOK) { sFixedOK = false; sFixedOffAfterHang++; }   // v0.70.22: never twice
     gpuBusy = false;
     rcsQPend = false;                                           // v0.70.20
     gpuBusyMS = 0;
@@ -2074,7 +2077,6 @@ static void leanTrim(UInt32 *t, UInt32 level, bool later) {
 #define FX_FROM    79                                          // PIPE_CONTROL, STATE_BASE_ADDRESS, PIPE_CONTROL
 #define FX_TO      113
 static UInt64 sFixedDraws, sFixedSBASkipped;
-static bool sFixedNow, sFixedValid;                            // this call uses it / a fixed SBA is in effect in the job
 static bool mtlFixedTemplateOK() {
     const UInt32 dyn = DRW_VA + DRW_DYN_OFF - (UInt32)CPT_DSB;
     return (kDrawCmds[FX_BLEND - 1] >> 16) == 0x7824 && kDrawCmds[FX_BLEND] == ((dyn + DYN_BLEND) | 1) &&
@@ -2207,7 +2209,10 @@ int IrisXeProbe::mtlBuildDraw(const XeDrawDesc *d, volatile UInt32 *base, UInt32
     const UInt32 dynVA = baseVA + DRW_DYN_OFF;                 // absolute addresses: this slot
     const UInt32 relDyn = DRW_VA + DRW_DYN_OFF;                // offsets from the dynamic state base (moved with the slot)
     // v0.70.21: fixed base addresses (sFixedNow): offsets from CPT_DSB to this slot, binding tables in the pool
-    const bool fixed = sFixedNow;
+    // v0.70.22: only slots - they lie above the pool, so the entries' distances are positive. v0.70.21 also used it
+    // for the single-draw pages (DRW_VA, below the pool): negative distances, surface states far outside memory,
+    // the GPU hung at once (5 Dec: round 2, frames stopped within a second)
+    const bool fixed = sFixedNow && baseVA >= BTP_VA + BTP_PAGES * 4096;
     const UInt32 btIdx = baseVA == DRW_VA ? (UInt32)XE_SLOTS_ALL : (baseVA - SLOT_VA(0)) / 0x4000u;
     volatile UInt32 *bp = fixed ? btpVA + btIdx * (BTP_BLOCK / 4) : nullptr;
     const UInt32 sBias = baseVA + DRW_SURF_OFF - BTP_VA;       // pool -> this slot's surface states
@@ -2359,7 +2364,7 @@ int IrisXeProbe::mtlBuildDraw(const XeDrawDesc *d, volatile UInt32 *base, UInt32
             if (sFixedValid) { for (UInt32 k = FX_FROM; k < FX_TO; k++) t[k] = 0; sFixedSBASkipped++; }   // MI_NOOP
             sFixedValid = true;
             sFixedDraws++;
-        }
+        } else sFixedValid = false;                             // v0.70.22: this draw set its own (slot) bases
         DP(t, 0, RD_RECT_XMAX, d->width - 1);
         DP(t, 0, RD_RECT_YMAX, d->height - 1);
         if (d->sysValues & 1) { DP(t, 0, RD_SGVS_VID_EN, 1); DP(t, 0, RD_SGVS_VID_COMP, 0); DP(t, 0, RD_SGVS_VID_ELEM, d->sysSlot); }
@@ -2703,7 +2708,8 @@ int IrisXeProbe::mtlRunDraw3D(const XeSpaceArgs *a, UInt32 *seqOut) {
         sWrN = 0; sRdN = 0;
         for (UInt32 slot = 0; i < cnt && slot < maxSlots; slot++) {
             const XeDrawDesc *d = &ds[i];
-            bool alone = cnt == 1 && !sQueueNow;                  // v0.70.20: queued jobs always use their slot set
+            bool alone = cnt == 1 && !sQueueNow && !sFixedNow;    // v0.70.20: queued jobs always use their slot set
+                                                                   // v0.70.22: fixed-base draws too (pool below slots)
             volatile UInt32 *base = alone ? drwVA : slotVA[grp * XE_BATCH_SLOTS + slot];
             UInt32 baseVA = alone ? DRW_VA : SLOT_VA(grp * XE_BATCH_SLOTS + slot);
             if (!base) return -6;
@@ -2955,7 +2961,7 @@ int IrisXeProbe::mtlJobFinished(UInt32 seq, uint64_t tIn, uint64_t t0_, uint64_t
             if (o < sizeof(t)) o += snprintf(t + o, sizeof(t) - o, " | v0.63.1 flushes between draws: %llu skipped, %llu needed", sFlushSkipped, sFlushDone);
             if (o < sizeof(t)) o += snprintf(t + o, sizeof(t) - o, " | v0.70.17 lean %u (%s): %llu draws", mtlLean, sLeanOK ? "template ok" : "template differs - off", sLeanTrims);
             if (o < sizeof(t)) o += snprintf(t + o, sizeof(t) - o, " | v0.70.21 fixed bases %s: %llu draws, %llu without their own base change",
-                                             !sFixedOK ? "unavailable" : sFixedNow ? "on" : "off (lean 3 turns it on)", sFixedDraws, sFixedSBASkipped);
+                                             !sFixedOK ? (sFixedOffAfterHang ? "OFF after a GPU reset" : "unavailable") : sFixedNow ? "on" : "off (lean 3 turns it on)", sFixedDraws, sFixedSBASkipped);
             if (o < sizeof(t)) snprintf(t + o, sizeof(t) - o, " | v0.68.37 job end seen by spinning: %llu, slept: %llu", sSpinHits, sSpinMiss);
             setProperty("IrisXe-DrawPhases", t);
             mtlQueuePublish();                                  // v0.70.20
