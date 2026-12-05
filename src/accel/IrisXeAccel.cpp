@@ -292,7 +292,7 @@ SYSCTL_PROC(_debug, OID_AUTO, irisxe_async, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
 // sudo sysctl debug.irisxe_batch=N - up to N draws (1..8) per GPU job; 0 = IrisXeCore's default (4).
 // Boot-args -irisxeflush / irisxebatch=N start with them.
 int gIrisXeFlush = -1, gIrisXeBatch = -1;
-int gIrisXeLean = 0;                          // v0.70.17: debug.irisxe_lean 0-2 (fewer GPU stalls between draws; test)
+int gIrisXeLean = 2;                          // v0.70.17: debug.irisxe_lean 0-2; v0.70.18: 2 by default (test 5 Dec: 24.8 -> 26.0 fps, nothing broken)
 int gIrisXePSTest = 0;
 UInt32 IrisXeDrawFlags() {
     // v0.68.42: smart flushing on by default from 90 s after boot; v0.68.44: off again - the A/B test on one Maps view
@@ -359,7 +359,7 @@ static int sysctlBatch SYSCTL_HANDLER_ARGS {
     int v = gIrisXeBatch < 0 ? 0 : gIrisXeBatch;
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr) return err;
-    if (v < 0 || v > 8) return EINVAL;
+    if (v < 0 || v > 24) return EINVAL;                       // v0.70.18: 8 -> 24 (IrisXeCore 24 state slots)
     gIrisXeBatch = v;
     return 0;
 }

@@ -1113,7 +1113,7 @@ static bool prepDraw(IrisXeAccelerator *ax, IOAccelTask *task, const XeDrawCmd *
 // v0.49.0: batching. When the command buffer holds several draws in a row (the bundle keeps a render encoder's
 // draws in one segment), they all go to the GPU as one job; the queue's calls for the draws already done are
 // then skipped (sSkip). One queue command at a time (Apple's queue lock).
-#define XE_ACCEL_BATCH 16
+#define XE_ACCEL_BATCH 32                    // v0.70.18: 16 -> 32 draws per call (IrisXeCore: up to 24 per GPU job)
 static const void *sSkip[XE_ACCEL_BATCH];
 static UInt32 sSkipN, sSkipI;
 static bool skipDone(const void *cmd) {

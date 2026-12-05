@@ -82,7 +82,7 @@ public:
     volatile UInt32 *rcsVA = nullptr;
     UInt64   rcsPhys = 0;
     IOBufferMemoryDescriptor *drwMem = nullptr;   // milestone 5c: draw state pages
-#define XE_BATCH_SLOTS 8                              // v0.49.0: draws per GPU job (state copies)
+#define XE_BATCH_SLOTS 24                             // v0.49.0: draws per GPU job (state copies); v0.70.18: 8 -> 24
 #define XE_BATCH_MAX   64                             //          draws per call
     IOBufferMemoryDescriptor *slotMem[XE_BATCH_SLOTS] = {};
     volatile UInt32 *slotVA[XE_BATCH_SLOTS] = {};

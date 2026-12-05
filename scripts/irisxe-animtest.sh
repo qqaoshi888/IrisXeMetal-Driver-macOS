@@ -1,9 +1,9 @@
 #!/bin/bash
-# IrisXe animation test (v0.70.17). Measures how smooth window animations are and tests the next speed fix, in one run.
+# IrisXe animation test (v0.70.18). Measures how smooth window animations are and tests the next speed fix, in one run.
 # It opens a Finder window and minimizes / restores it 6 times by itself (the Dock "genie" animation), three times:
-#   round 1: the current default (v0.70.17: WindowServer's jobs back to back, smart flushing)
-#   round 2: "lean" level 1 - fewer GPU pipeline stalls in a job's later draws (debug.irisxe_lean=1)
-#   round 3: "lean" level 2 - also no stall after each draw (debug.irisxe_lean=2); put back to 0 afterwards
+#   round 1: the current default - up to 6 draws per GPU job (debug.irisxe_batch=6)
+#   round 2: bigger GPU jobs - up to 16 draws per job (debug.irisxe_batch=16)
+#   round 3: biggest GPU jobs - up to 24 draws per job (debug.irisxe_batch=24); put back afterwards
 # For each round: frames per second, the GPU clock, a timeline of every step of the first 3 cycles (each GPU job,
 # copy, hand-over to the screen, screen refresh), and in round 1 where WindowServer spends its CPU time.
 #     sudo bash irisxe-animtest.sh
@@ -14,7 +14,7 @@ if [ "$(id -u)" != 0 ]; then echo "Run with sudo: sudo bash irisxe-animtest.sh";
 U=$(stat -f %Su /dev/console)
 OUT="irisxe-anim-$(date +%H%M%S)"
 mkdir -p "$OUT"
-LEAN0=$(sysctl -n debug.irisxe_lean 2>/dev/null)
+BATCH0=$(sysctl -n debug.irisxe_batch 2>/dev/null)
 # the batch size and background completion switch on 90 s after boot: measure after that
 UP=$(( $(date +%s) - $(sysctl -n kern.boottime | sed -E 's/^[{] sec = ([0-9]+),.*/\1/') ))
 if [ "$UP" -lt 180 ]; then
@@ -58,26 +58,26 @@ round() {   # $1 = number, $2 = name
 }
 
 { sw_vers; kextstat 2>/dev/null | grep -i irisxe | awk '{print $6, $7}'
-  echo "async $(sysctl -n debug.irisxe_async 2>/dev/null), batch $(sysctl -n debug.irisxe_batch 2>/dev/null), wspipe $(sysctl -n debug.irisxe_wspipe 2>/dev/null), flush $(sysctl -n debug.irisxe_flush 2>/dev/null), lean at start: $LEAN0, uptime: $(uptime)"
+  echo "async $(sysctl -n debug.irisxe_async 2>/dev/null), wspipe $(sysctl -n debug.irisxe_wspipe 2>/dev/null), flush $(sysctl -n debug.irisxe_flush 2>/dev/null), lean $(sysctl -n debug.irisxe_lean 2>/dev/null), batch at start: $BATCH0, uptime: $(uptime)"
   echo "display: $(system_profiler SPDisplaysDataType 2>/dev/null | grep -E 'Resolution|UI Looks' | tr -s ' ' | tr '\n' ' ')"; } > "$OUT/info.txt"
 
 echo "== round 1 of 3: the current default (don't touch anything)..."
-sysctl debug.irisxe_lean=0 > /dev/null 2>&1
+sysctl debug.irisxe_batch=6 > /dev/null 2>&1
 if [ -n "$WS" ]; then sample "$WS" 10 1 -mayDie -file "$OUT/windowserver-sample.txt" > /dev/null 2>&1 & fi
 SP=$!
 top -l 4 -s 3 -n 12 -o cpu -stats pid,command,cpu,threads > "$OUT/top.txt" &
 TP=$!
-round 1 "current default (lean 0)"
+round 1 "current default (batch 6)"
 wait $SP $TP 2>/dev/null
 
-echo "== round 2 of 3: speed fix, level 1 (don't touch anything)..."
-sysctl debug.irisxe_lean=1 > /dev/null 2>&1
-round 2 "lean 1"
-echo "== round 3 of 3: speed fix, level 2 (don't touch anything)..."
-sysctl debug.irisxe_lean=2 > /dev/null 2>&1
-round 3 "lean 2"
-sysctl debug.irisxe_lean="${LEAN0:-0}" > /dev/null 2>&1
-echo "lean put back to $(sysctl -n debug.irisxe_lean 2>/dev/null)" >> "$OUT/info.txt"
+echo "== round 2 of 3: bigger GPU jobs (don't touch anything)..."
+sysctl debug.irisxe_batch=16 > /dev/null 2>&1
+round 2 "batch 16"
+echo "== round 3 of 3: biggest GPU jobs (don't touch anything)..."
+sysctl debug.irisxe_batch=24 > /dev/null 2>&1
+round 3 "batch 24"
+sysctl debug.irisxe_batch="${BATCH0:-6}" > /dev/null 2>&1
+echo "batch put back to $(sysctl -n debug.irisxe_batch 2>/dev/null)" >> "$OUT/info.txt"
 
 osa 'tell application "Finder" to close window 1' > /dev/null
 echo
