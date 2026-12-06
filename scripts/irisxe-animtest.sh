@@ -1,9 +1,9 @@
 #!/bin/bash
-# IrisXe animation test (v0.70.24). Measures how smooth window animations are and tests the next speed fix, in one run.
+# IrisXe animation test (v0.70.25). Measures how smooth window animations are and tests the next speed fix, in one run.
 # It opens a Finder window and minimizes / restores it 6 times by itself (the Dock "genie" animation), three times:
 #   round 1: the current default (debug.irisxe_lean=4: no GPU stops between draws)
-#   round 2: + queued GPU jobs: the next job is ready behind the running one, no GPU idle time (debug.irisxe_queue=1)
-#   round 3: + queued + WindowServer's draws merged into bigger jobs (debug.irisxe_wsmerge=1)
+#   round 2: + no hidden GPU stops: drawing area / depth settings sent only when they change (debug.irisxe_lean=5)
+#   round 3: lean 5 + WindowServer's draws merged into bigger jobs (debug.irisxe_wsmerge=1)
 # Everything is put back afterwards.
 # For each round: frames per second, the GPU clock, a timeline of every step of the first 3 cycles (each GPU job,
 # copy, hand-over to the screen, screen refresh), and in round 1 where WindowServer spends its CPU time.
@@ -26,10 +26,11 @@ if [ "$UP" -lt 300 ]; then
     sleep $((300 - UP))
 fi
 # v0.70.21: and until the Mac is quiet (the 5 Dec run had load 11 and was slower in every round): up to 3 minutes
-for i in $(seq 1 36); do
+# v0.70.25: the 1-minute load below 3 (6 Dec runs had 5-minute loads of 8-9: every round slower): up to 5 minutes
+for i in $(seq 1 60); do
     L=$(sysctl -n vm.loadavg | awk '{print int($2)}')
-    [ "$L" -lt 4 ] && break
-    [ "$i" = 1 ] && echo "The Mac is still busy (load $L). Waiting until it is quiet (up to 3 minutes)..."
+    [ "$L" -lt 3 ] && break
+    [ "$i" = 1 ] && echo "The Mac is still busy (load $L). Waiting until it is quiet (up to 5 minutes)..."
     sleep 5
 done
 WS=$(pgrep -x WindowServer | head -1)
@@ -80,15 +81,15 @@ if [ -n "$WS" ]; then sample "$WS" 10 1 -mayDie -file "$OUT/windowserver-sample.
 SP=$!
 top -l 4 -s 3 -n 12 -o cpu -stats pid,command,cpu,threads > "$OUT/top.txt" &
 TP=$!
-round 1 "current default (lean 4, batch $BATCH0, queue 0, merge 0)"
+round 1 "current default (lean 4, batch $BATCH0, merge 0)"
 wait $SP $TP 2>/dev/null
 
-echo "== round 2 of 3: queued GPU jobs (don't touch anything)..."
-sysctl debug.irisxe_queue=1 > /dev/null 2>&1
-round 2 "lean 4, queue 1, merge 0"
-echo "== round 3 of 3: queued + merged draws (don't touch anything)..."
+echo "== round 2 of 3: no hidden GPU stops (don't touch anything)..."
+sysctl debug.irisxe_lean=5 > /dev/null 2>&1
+round 2 "lean 5, merge 0"
+echo "== round 3 of 3: lean 5 + merged draws (don't touch anything)..."
 sysctl debug.irisxe_wsmerge=1 > /dev/null 2>&1
-round 3 "lean 4, queue 1, merge 1"
+round 3 "lean 5, merge 1"
 sysctl debug.irisxe_lean="${LEAN0:-4}" > /dev/null 2>&1
 sysctl debug.irisxe_queue="${QUEUE0:-0}" > /dev/null 2>&1
 sysctl debug.irisxe_wsmerge="${MERGE0:-0}" > /dev/null 2>&1
