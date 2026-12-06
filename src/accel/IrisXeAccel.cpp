@@ -292,11 +292,24 @@ SYSCTL_PROC(_debug, OID_AUTO, irisxe_async, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
 // sudo sysctl debug.irisxe_batch=N - up to N draws (1..8) per GPU job; 0 = IrisXeCore's default (4).
 // Boot-args -irisxeflush / irisxebatch=N start with them.
 int gIrisXeFlush = -1, gIrisXeBatch = -1;
+int gIrisXeLean = 3;                          // v0.70.23: default 3 (fixed base addresses worked 6 Dec, GPU time per draw 44 -> 25 us)
+int gIrisXeQueue = 0;                         // v0.70.20: debug.irisxe_queue 0/1 (test; off by default)
 int gIrisXePSTest = 0;
 UInt32 IrisXeDrawFlags() {
     // v0.68.42: smart flushing on by default from 90 s after boot; v0.68.44: off again - the A/B test on one Maps view
     // showed no gain (26.3 fps / 38% on time off, 25.2 / 26% on). Boot-arg -irisxeflush or sysctl: on.
-    if (gIrisXeFlush < 0) gIrisXeFlush = PE_parse_boot_argn("-irisxeflush", nullptr, 0) ? 1 : 0;
+    // v0.70.17: on again by default - the window animation test (4 Dec: genie minimize 22.6 -> 23.9 fps, nothing broken)
+    // gains where Maps didn't; boot-arg -irisxenoflush or sysctl debug.irisxe_flush=0: off.
+    // Like the batch size: only from 90 s after boot (the boot itself as it always ran).
+    if (gIrisXeFlush < 0) {
+        if (PE_parse_boot_argn("-irisxenoflush", nullptr, 0)) gIrisXeFlush = 0;
+        else if (PE_parse_boot_argn("-irisxeflush", nullptr, 0)) gIrisXeFlush = 1;
+        else {
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+            if (ns >= 90ULL * 1000000000ULL) gIrisXeFlush = 1;
+        }
+    }
     // v0.68.35: 6 draws per GPU job by default (batch test after the ring fix: no hangs at 5..8, Maps 56 fps / 86%
     // on time at 6) - like background completion, only from 90 s after boot; boot-arg irisxebatch=N sets it
     UInt32 batchNow = 0;
@@ -306,11 +319,12 @@ UInt32 IrisXeDrawFlags() {
         else {
             uint64_t ns = 0;
             absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-            if (ns >= 90ULL * 1000000000ULL) gIrisXeBatch = 6;
+            if (ns >= 90ULL * 1000000000ULL) gIrisXeBatch = 16;   // v0.70.19: 6 -> 16 (test 5 Dec: 27.0 -> 31.3 fps)
         }
     }
     batchNow = gIrisXeBatch < 0 ? 0 : (UInt32)gIrisXeBatch;
-    UInt32 f = (gIrisXeFlush > 0 ? 2u : 0u) | (batchNow << 8);
+    UInt32 f = (gIrisXeFlush > 0 ? 2u : 0u) | (batchNow << 8) | ((UInt32)(gIrisXeLean & 7) << 16);   // v0.70.17: lean (v0.70.23: 3 bits)
+    if (gIrisXeQueue == 1) f |= 1u << 19;                    // v0.70.20: debug.irisxe_queue (v0.70.23: bit 19)
     if (gIrisXePSTest > 0) {                                  // v0.63.2: only for the test program's own draws
         char nm[32] = {};
         proc_selfname(nm, sizeof(nm));
@@ -347,7 +361,7 @@ static int sysctlBatch SYSCTL_HANDLER_ARGS {
     int v = gIrisXeBatch < 0 ? 0 : gIrisXeBatch;
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr) return err;
-    if (v < 0 || v > 8) return EINVAL;
+    if (v < 0 || v > 24) return EINVAL;                       // v0.70.18: 8 -> 24 (IrisXeCore 24 state slots)
     gIrisXeBatch = v;
     return 0;
 }
@@ -378,6 +392,41 @@ static int sysctlTiming SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, irisxe_timing, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlTiming, "I",
             "1: reset the frame timing (IrisXe-FrameTiming)");
+// v0.70.20: sudo sysctl debug.irisxe_queue=0/1 - a draw job that comes while the GPU is busy is started by the job
+// end itself (IrisXeCore), the next job is prepared meanwhile in a second set of state slots
+static int sysctlQueue SYSCTL_HANDLER_ARGS {
+    int v = gIrisXeQueue;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v < 0 || v > 1) return EINVAL;
+    gIrisXeQueue = v;
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, irisxe_queue, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlQueue, "I",
+            "1: draw jobs queued behind the running one (started by its end), 0: one at a time");
+// v0.70.19: sudo sysctl debug.irisxe_wsmerge=0/1 - WindowServer's draws collected across render passes (IrisXeAccelMachines)
+extern int gIrisXeWsMerge;
+static int sysctlWsMerge SYSCTL_HANDLER_ARGS {
+    int v = gIrisXeWsMerge;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v < 0 || v > 1) return EINVAL;
+    gIrisXeWsMerge = v;
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, irisxe_wsmerge, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlWsMerge, "I",
+            "1: WindowServer's draws of several render passes go to the GPU together (up to 32 per call)");
+// v0.70.17: sudo sysctl debug.irisxe_lean=0/1/2 - fewer GPU pipeline stalls between the draws of a job (IrisXeCore)
+static int sysctlLean SYSCTL_HANDLER_ARGS {
+    int v = gIrisXeLean;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v < 0 || v > 4) return EINVAL;
+    gIrisXeLean = v;
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, irisxe_lean, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlLean, "I",
+            "0: every draw stalls the GPU as before, 1: fewer stalls in a job's later draws, 2: also none after each draw, 3: 2 + fixed base addresses (no base change per draw, v0.70.21), 4: 3 + no stalls between draws (v0.70.23)");
 // v0.70.15: sudo sysctl debug.irisxe_wspipe=0/1 - WindowServer's draw jobs don't wait for each other (IrisXeAccelMachines)
 extern int gIrisXeWsPipe;
 static int sysctlWsPipe SYSCTL_HANDLER_ARGS {
@@ -442,6 +491,9 @@ void IrisXeRegisterSysctl() {
     sysctl_register_oid(&sysctl__debug_irisxe_timing);
     sysctl_register_oid(&sysctl__debug_irisxe_trace);       // v0.70.13
     sysctl_register_oid(&sysctl__debug_irisxe_wspipe);      // v0.70.15
+    sysctl_register_oid(&sysctl__debug_irisxe_lean);        // v0.70.17
+    sysctl_register_oid(&sysctl__debug_irisxe_wsmerge);     // v0.70.19
+    sysctl_register_oid(&sysctl__debug_irisxe_queue);       // v0.70.20
     sysctl_register_oid(&sysctl__debug_irisxe_async);       // v0.63.0
     sysctl_register_oid(&sysctl__debug_irisxe_flush);       // v0.63.1
     sysctl_register_oid(&sysctl__debug_irisxe_batch);

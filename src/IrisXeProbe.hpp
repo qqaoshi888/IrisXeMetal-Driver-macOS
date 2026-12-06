@@ -82,21 +82,39 @@ public:
     volatile UInt32 *rcsVA = nullptr;
     UInt64   rcsPhys = 0;
     IOBufferMemoryDescriptor *drwMem = nullptr;   // milestone 5c: draw state pages
-#define XE_BATCH_SLOTS 8                              // v0.49.0: draws per GPU job (state copies)
+#define XE_BATCH_SLOTS 24                             // v0.49.0: draws per GPU job (state copies); v0.70.18: 8 -> 24
 #define XE_BATCH_MAX   64                             //          draws per call
-    IOBufferMemoryDescriptor *slotMem[XE_BATCH_SLOTS] = {};
-    volatile UInt32 *slotVA[XE_BATCH_SLOTS] = {};
+#define XE_SLOT_GROUPS 2                              // v0.70.20: two sets of slots - the next job is built while one runs
+#define XE_SLOTS_ALL   (XE_BATCH_SLOTS * XE_SLOT_GROUPS)
+    IOBufferMemoryDescriptor *slotMem[XE_SLOTS_ALL] = {};
+    volatile UInt32 *slotVA[XE_SLOTS_ALL] = {};
     // v0.60.1: a copy of each slot's draw state (and of the single-draw pages, index XE_BATCH_SLOTS) in normal cached
     // memory. The draw is built there, then copied to the slot in one go: the slots are write-combining memory, and
     // every read the build did there (x |= y, read-modify-write) went all the way to RAM. -irisxenoshadow: off.
     UInt32  *mtlShadow[XE_BATCH_SLOTS + 1] = {};
     bool     mtlShadowReady[XE_BATCH_SLOTS + 1] = {};
     uint64_t rcsDoneAt = 0;                                // v0.60.1: when the last render job was seen finished
-    UInt64   slotPhys[XE_BATCH_SLOTS] = {};
+    UInt64   slotPhys[XE_SLOTS_ALL] = {};
+    // v0.70.20: queued render jobs (debug.irisxe_queue=1). A draw job that comes while the render engine is busy is
+    // kept (rcsQBuf) and started by the job-end handler itself, not by the waiting thread after it woke up: the GPU
+    // no longer idles while WindowServer's next draws are prepared. At most one job waits; it uses the other slot set.
+    bool     mtlQueueOK = false;                       // the second slot set exists
+    bool     rcsQPend = false;
+    UInt32   rcsQN = 0;
+    UInt32   mtlGroup = 0, mtlGroupSeq[XE_SLOT_GROUPS] = {};
+    UInt32   mtlRetiredSeq = 0;                        // newest job left running without its statistics
+    UInt64   rcsQueued = 0, rcsQKicks = 0, rcsQFails = 0, rcsQBusy = 0, mtlOverlaps = 0, mtlGroupWaits = 0;
+    static IOReturn mtlTryQueueRenderGated(OSObject *owner, void *cmds, void *count, void *seqOut, void *);
+    void     mtlQueuePublish();
     bool     mtlBatchOK = false;
     UInt32   mtlBatchSlots = 4;                       // v0.49.3: IrisXe-BatchCfg (v0.57.0: 4 by default; 6+ hung the GPU)
     bool     mtlBatchBarrier = true;
     volatile UInt32 *drwVA = nullptr;
+    // v0.70.21: binding tables of all draws in one pool (GPU VA BTP_VA), so one surface state base serves a whole
+    // job: binding table pointers reach only 64 KB from it (debug.irisxe_lean=3, "fixed base addresses")
+    IOBufferMemoryDescriptor *btpMem = nullptr;
+    volatile UInt32 *btpVA = nullptr;
+    UInt64   btpPhys = 0;
     UInt64   drwPhys = 0;
     bool     rcsOn = false, rcsCtxFresh = true, rcsFirstDone = false;
     UInt32   rcsRingTail = 0, rcsSeqSubmitted = 0, rcsSeqDone = 0, rcsPCSent = 0, rcsPCOK = 0;
@@ -174,11 +192,13 @@ public:
     int      mtlJobFinished(UInt32 seq, uint64_t tIn, uint64_t t0, uint64_t tSub, UInt32 n, UInt32 nd,
                             UInt32 drawsHere, UInt32 clearsHere, const struct XeDrawDesc *d, UInt32 timeoutMS, UInt32 resets0);
     int      mtlFinishAsync();                                     // mtlJobLock held
+    void     mtlRetireAsync();                                     // v0.70.20: mtlJobLock held
     bool     mtlAsyncPend = false;
     UInt32   mtlAsyncSeq = 0, mtlAsyncN = 0, mtlAsyncND = 0, mtlAsyncDraws = 0, mtlAsyncClears = 0, mtlAsyncTimeout = 0;
     uint64_t mtlAsyncTIn = 0, mtlAsyncT0 = 0, mtlAsyncTSub = 0;
     void    *mtlAsyncDesc = nullptr;                               // a copy of the job's first XeDrawDesc (statistics)
     UInt32   mtlAsyncJobs = 0, mtlAsyncLate = 0;
+    UInt32   mtlLean = 0;                                   // v0.70.17: fewer pipeline stalls between draws (0-2)
     UInt32   mtlPSTest = 0, mtlPSTestDraws = 0;                     // v0.63.2: fill-rate test shaders                    // left running / still running when the next came
     bool     mtlBatchTemplatesOK();
     UInt32   mtlDraws = 0, mtlClears = 0, mtlDrawFails = 0, mtlDbgMode2 = 0;

@@ -720,11 +720,12 @@ static void asyncState(const char *why) {
     strlcpy(sAsyncWhy, why, sizeof(sAsyncWhy));
     if (!IrisXeAccelerator::sInstance) return;
     char t[300];
-    extern int gIrisXeWsPipe;
-    extern UInt64 IrisXeWsPipeStat(int);
-    snprintf(t, sizeof(t), "%s | %llu command buffers completed later, %llu signalled, %llu GPU timeouts, %llu waited in the queue (ring full) | WindowServer draw jobs waited for (v0.69.6): %llu | WindowServer pipelining %s: %llu jobs, %llu waits, %llu timeouts",
+    extern int gIrisXeWsPipe, gIrisXeWsMerge;
+    extern UInt64 IrisXeWsPipeStat(int), IrisXeWsMergeStat(int);
+    snprintf(t, sizeof(t), "%s | %llu command buffers completed later, %llu signalled, %llu GPU timeouts, %llu waited in the queue (ring full) | WindowServer draw jobs waited for (v0.69.6): %llu | WindowServer pipelining %s: %llu jobs, %llu waits, %llu timeouts | merging %s: %llu calls (%llu draws) sent as %llu",
              sAsyncWhy, sAsyncCbs, sAsyncSignals, sAsyncTimeouts, sAsyncInline, sWsSync, gIrisXeWsPipe == 1 ? "on" : "off",
-             IrisXeWsPipeStat(0), IrisXeWsPipeStat(1), IrisXeWsPipeStat(2));
+             IrisXeWsPipeStat(0), IrisXeWsPipeStat(1), IrisXeWsPipeStat(2), gIrisXeWsMerge == 1 ? "on" : "off",
+             IrisXeWsMergeStat(0), IrisXeWsMergeStat(1), IrisXeWsMergeStat(2));
     IrisXeAccelerator::sInstance->setProperty("IrisXe-AsyncState", t);
 }
 // an IOAccelEvent: 8 slots of (stamp index, value); index -1 = empty
@@ -880,6 +881,7 @@ static int wsPipeOn() {
 }
 static UInt32 sWsPipeSeq;
 static UInt64 sWsPipeJobs, sWsPipeWaits, sWsPipeTimeouts;
+static void wsFlushPend(IrisXeAccelerator *ax);           // v0.70.19 (with runDraw)
 UInt64 IrisXeWsPipeStat(int i) { return i == 0 ? sWsPipeJobs : i == 1 ? sWsPipeWaits : sWsPipeTimeouts; }
 static void wsPipeWait(IrisXeAccelerator *ax) {
     if (!sWsPipeSeq || !ax) return;
@@ -909,6 +911,7 @@ IRISXE_SLOT_RET IrisXeCommandQueue::processCommandBuffer(unsigned int a, unsigne
         sAsyncCbs++;
         workSignal(sCbV);
     } else if (sCbAsync && IrisXeAccelerator::sInstance) asyncFinishCb(this, IrisXeAccelerator::sInstance);
+    wsFlushPend(IrisXeAccelerator::sInstance);           // v0.70.19: WindowServer's collected draws
     wsPipeWait(IrisXeAccelerator::sInstance);            // v0.70.15: the command buffer ends with its GPU work done
     UInt64 ns = ktNs(mach_absolute_time() - t0);
     if (!sKtSince) sKtSince = t0;
@@ -1113,7 +1116,7 @@ static bool prepDraw(IrisXeAccelerator *ax, IOAccelTask *task, const XeDrawCmd *
 // v0.49.0: batching. When the command buffer holds several draws in a row (the bundle keeps a render encoder's
 // draws in one segment), they all go to the GPU as one job; the queue's calls for the draws already done are
 // then skipped (sSkip). One queue command at a time (Apple's queue lock).
-#define XE_ACCEL_BATCH 16
+#define XE_ACCEL_BATCH 32                    // v0.70.18: 16 -> 32 draws per call (IrisXeCore: up to 24 per GPU job)
 static const void *sSkip[XE_ACCEL_BATCH];
 static UInt32 sSkipN, sSkipI;
 static bool skipDone(const void *cmd) {
@@ -1264,6 +1267,36 @@ static void workSignal(UInt32 v) {                  // the stamp value to pass a
     workPush();
 }
 
+// ---- v0.70.19: WindowServer draw merging (debug.irisxe_wsmerge=1) ------------------------------------------------
+// The animation test showed WindowServer's big command buffer as ~67 draw calls of ~6 draws each: each render pass
+// (layer) is its own segment, and draws were only batched within one segment. With merging, WindowServer's draws are
+// collected across segments (in order, same address space) and sent as one call of up to 32 draws - IrisXeCore makes
+// GPU jobs of debug.irisxe_batch draws from it. Collected draws go out before any other kernel command (copy, fill,
+// compute) and at the end of the command buffer, which still completes only after its GPU work.
+int gIrisXeWsMerge = 0;
+static XeDrawDesc sWsPend[XE_ACCEL_BATCH];
+static UInt32 sWsPendN, sWsPendSpace;
+static UInt64 sWsMergeCalls, sWsMergeDraws, sWsMergeFlushes;
+UInt64 IrisXeWsMergeStat(int i) { return i == 0 ? sWsMergeCalls : i == 1 ? sWsMergeDraws : sWsMergeFlushes; }
+static void wsFlushPend(IrisXeAccelerator *ax) {
+    if (!sWsPendN || !ax) { sWsPendN = 0; return; }
+    UInt32 cnt = sWsPendN, space = sWsPendSpace;
+    sWsPendN = 0;
+    sWsMergeFlushes++;
+    UInt32 aseq = 0;
+    uint64_t t0 = mach_absolute_time();
+    int r = ax->coreDraws(space, sWsPend, cnt, 2000, &aseq);
+    if (aseq) { sWsPipeSeq = aseq; sWsPipeJobs++; }
+    sKtDrawNs += ktNs(mach_absolute_time() - t0);
+    sKtJobs++; sKtDraws += cnt;
+    if (sTraceOn) {
+        UInt64 dus = ktNs(mach_absolute_time() - t0) / 1000;
+        IrisXeTrace('j', (cnt << 24) | (UInt32)(dus > 0xFFFFFF ? 0xFFFFFF : dus));
+    }
+    if (cnt > 1) { ax->countMetal(11, 1); sBatchJobs++; sBatchDraws += cnt; batchStatPublish(cnt); }
+    drawResult(ax, sWsPend, cnt, space, r, "WindowServer");
+}
+
 static IRISXE_SLOT_RET runDraw(IOAccelCommandQueue *q, IrisXeAccelerator *ax, IOAccelTask *task,
                                const XeDrawCmd *k, const UInt8 *end, IOAccelSegmentResourceList *list) {
     static XeDrawDesc batch[XE_ACCEL_BATCH];
@@ -1330,6 +1363,16 @@ static IRISXE_SLOT_RET runDraw(IOAccelCommandQueue *q, IrisXeAccelerator *ax, IO
     UInt32 aseq = 0;
     irisxeWorkDrain();                              // v0.68.40: the worker was just switched off: its queue first
     const bool wsPipe = isWS && !wantAsync && wsPipeOn() == 1 && ax->coreABI() >= 10;   // v0.70.15
+    if (wsPipe && gIrisXeWsMerge == 1) {            // v0.70.19: collect; sent with the next ones (wsFlushPend)
+        if (sWsPendN && ((UInt32)space != sWsPendSpace || sWsPendN + cnt > XE_ACCEL_BATCH)) wsFlushPend(ax);
+        memcpy(&sWsPend[sWsPendN], batch, sizeof(XeDrawDesc) * cnt);
+        sWsPendN += cnt; sWsPendSpace = (UInt32)space;
+        sWsMergeCalls++; sWsMergeDraws += cnt;
+        sKtLookNs += ktNs(tDraw - tLook);
+        if (sTraceOn) { UInt64 lus = ktNs(tDraw - tLook) / 1000; if (lus >= 50) IrisXeTrace('m', (UInt32)lus); }
+        return 0;
+    }
+    wsFlushPend(ax);                                // (merging switched off meanwhile: what was collected first)
     int r = ax->coreDraws((UInt32)space, batch, cnt, 2000, (wantAsync || wsPipe) ? &aseq : nullptr);
     if (aseq && wsPipe) { sWsPipeSeq = aseq; sWsPipeJobs++; }
     else if (aseq) asyncNote(q, ax, list, aseq);
@@ -1367,6 +1410,7 @@ IRISXE_SLOT_RET IrisXeCommandQueue::processSegmentKernelCommand(IOAccelSegmentRe
     }
     IrisXeAccelerator *ax = IrisXeAccelerator::sInstance;
     if (w[0] == XE_KCMD_DRAW && skipDone(cmd)) return 0;   // v0.49.0: already run with the draw before it
+    if (w[0] != XE_KCMD_DRAW) wsFlushPend(ax);             // v0.70.19: WindowServer's collected draws first
     if (w[0] != XE_KCMD_DRAW) irisxeWorkDrain();          // v0.68.40: queued draws first (order)
     if (w[0] != XE_KCMD_DRAW) wsPipeWait(ax);              // v0.70.15: WindowServer's running draw jobs first
     if (ax && w[0] == XE_KCMD_DRAW)
