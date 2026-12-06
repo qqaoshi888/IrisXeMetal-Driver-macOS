@@ -292,7 +292,7 @@ SYSCTL_PROC(_debug, OID_AUTO, irisxe_async, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
 // sudo sysctl debug.irisxe_batch=N - up to N draws (1..8) per GPU job; 0 = IrisXeCore's default (4).
 // Boot-args -irisxeflush / irisxebatch=N start with them.
 int gIrisXeFlush = -1, gIrisXeBatch = -1;
-int gIrisXeLean = 3;                          // v0.70.23: default 3 (fixed base addresses worked 6 Dec, GPU time per draw 44 -> 25 us)
+int gIrisXeLean = 4;                          // v0.70.24: default 4 (6 Dec: no problems, GPU time per draw 34 -> 13 us)
 int gIrisXeQueue = 0;                         // v0.70.20: debug.irisxe_queue 0/1 (test; off by default)
 int gIrisXePSTest = 0;
 UInt32 IrisXeDrawFlags() {
