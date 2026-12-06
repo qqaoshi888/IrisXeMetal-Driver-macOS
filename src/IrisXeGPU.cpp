@@ -70,8 +70,12 @@ static bool mtlBatchTrimOK();                 // v0.56.8 (below)
 static bool sLeanOK;                          // v0.70.17 (below)
 static bool mtlLeanTemplateOK();
 static bool sFixedOK;                         // v0.70.21: fixed base addresses possible (below)
+static bool sLean4OK;                         // v0.70.23 (below)
+static bool mtlLean4TemplateOK();
 static bool mtlFixedTemplateOK();
 static bool sFixedNow, sFixedValid;           // v0.70.21: this call uses it / a fixed SBA is in effect in the job
+static bool sDsValid;                         // v0.70.23: sDs* = the job's last draw's depth / stencil buffers
+static UInt64 sDsVA, sDsSVA; static UInt32 sDsFlags;
 static UInt32 sFixedOffAfterHang;             // v0.70.22: switched off by a GPU reset during a fixed-base job
 static bool sBatchTrim = true;                // v0.56.8: boot-arg -irisxebatchfull: re-send everything (v0.56.7)
 #define RELOC_DRAW(t)  do { (t)[TPL_SBA_SURF] += delta; (t)[TPL_SBA_DYN] += delta; } while (0)
@@ -368,6 +372,7 @@ bool IrisXeProbe::gpuStart(IOPCIDevice *pci) {
         for (UInt32 k = 0; k <= XE_BATCH_SLOTS; k++) mtlShadow[k] = (UInt32 *)IOMallocAligned(DRW_PAGES * 4096, 64);
     sBatchTrim = mtlBatchTrimOK() && !PE_parse_boot_argn("-irisxebatchfull", nullptr, 0);   // v0.56.8
     sLeanOK = mtlLeanTemplateOK();                                                         // v0.70.17
+    sLean4OK = sLeanOK && mtlLean4TemplateOK() && !PE_parse_boot_argn("-irisxenolean4", nullptr, 0);   // v0.70.23
     sFixedOK = sLeanOK && btpVA && mtlBatchOK && mtlFixedTemplateOK() && !PE_parse_boot_argn("-irisxenofixed", nullptr, 0);   // v0.70.21
     rcsOn = rcsVA && !PE_parse_boot_argn("-irisxenorcs", nullptr, 0);
     cptWanted = rcsOn && PE_parse_boot_argn("-irisxecompute", nullptr, 0);
@@ -1203,6 +1208,7 @@ bool IrisXeProbe::gpuResetGated() {
     if (!ok) { gpuResetFails++; gpuStatus("HUNG (GPU reset failed)"); return false; }
     // everything after a reset is like after a wake: fresh rings, contexts, page tables, registers
     if (sFixedNow && sFixedOK) { sFixedOK = false; sFixedOffAfterHang++; }   // v0.70.22: never twice
+    if (mtlLean >= 4 && sLean4OK) sLean4OK = false;                         // v0.70.23: the same for lean 4
     gpuBusy = false;
     rcsQPend = false;                                           // v0.70.20
     gpuBusyMS = 0;
@@ -2054,6 +2060,18 @@ static void leanTrim(UInt32 *t, UInt32 level, bool later) {
     if (level >= 2) for (UInt32 k = 0; k < 2; k++) for (UInt32 j = 0; j < 6; j++) t[late[k] + j] = 0;
     sLeanTrims++;
 }
+// v0.70.23: lean 4 = 3 + the two CS stalls left in every draw: template dword 157 (CS + depth stall before
+// 3DSTATE_VS - a Gen7 workaround, iris has none on Gen12) and 304 (depth stall + depth flush before the depth /
+// stencil buffer packets: iris on Gen12 emits nothing there either; kept here whenever the buffers change). Only in a
+// job's later draws (its first draw follows the job prologue's stall anyway) and never after a clear (sDsValid).
+// Draws then overlap on the GPU; a draw that reads what an earlier one drew still gets the barrier before it
+// (smart flushing), and the job's end still flushes and stalls.
+static UInt64 sLean4Stalls, sLean4DepthKept;
+static bool mtlLean4TemplateOK() {
+    return (kDrawCmds[157] >> 16) == 0x7a00 && (kDrawCmds[157] & 0xFF) == 4 && (kDrawCmds[163] >> 16) == 0x7810 &&
+           (kDrawCmds[304] >> 16) == 0x7a00 && (kDrawCmds[304] & 0xFF) == 4 && (kDrawCmds[310] >> 16) == 0x7805 &&
+           157 >= D_AT_INST;
+}
 
 // v0.70.21: "fixed base addresses" (debug.irisxe_lean=3 = level 2 + this). Each draw changed both state base
 // addresses to its own slot (template dword 85, STATE_BASE_ADDRESS) and Gen12 requires a full stop of the GPU
@@ -2313,6 +2331,7 @@ int IrisXeProbe::mtlBuildDraw(const XeDrawDesc *d, volatile UInt32 *base, UInt32
         for (UInt32 i = 0; i < sizeof(kClearCmds) / 4; i++) c[i] = kClearCmds[i];
         RELOC_CLEAR(c);
         sFixedValid = false;                                    // v0.70.21: the clear sets its own bases
+        sDsValid = false;                                       // v0.70.23: and its own depth buffer
         DP(c, 0, RC_RECT_XMAX, d->width - 1);
         DP(c, 0, RC_RECT_YMAX, d->height - 1);
         // address / offset fields hold the address itself: value << shift must give it back (>> shift here)
@@ -2329,6 +2348,7 @@ int IrisXeProbe::mtlBuildDraw(const XeDrawDesc *d, volatile UInt32 *base, UInt32
         for (UInt32 i = 0; i < sizeof(kClearCmds) / 4; i++) c[i] = kClearCmds[i];
         RELOC_CLEAR(c);
         sFixedValid = false;                                    // v0.70.21
+        sDsValid = false;                                       // v0.70.23
         DP(c, 0, RC_RECT_XMAX, d->width - 1);
         DP(c, 0, RC_RECT_YMAX, d->height - 1);
         DP(c, 0, RC_CPS_ADDR, (dynVA + DYN_CLEAR) >> 5);
@@ -2353,6 +2373,18 @@ int IrisXeProbe::mtlBuildDraw(const XeDrawDesc *d, volatile UInt32 *base, UInt32
         UInt32 *t = sDrawTmpl;
         for (UInt32 i = 0; i < sizeof(kDrawCmds) / 4; i++) t[i] = kDrawCmds[i];
         leanTrim(t, mtlLean, sJobHasTemplate && sBatchTrim);   // v0.70.17 (before trimRepeat marks the job)
+        {   // v0.70.23: lean 4 (above)
+            const XeDrawDS &z = d->ds;
+            UInt32 fl = (z.depthWrite ? 1u : 0u) | (z.depthFormat << 8) | ((z.stencilVA && (z.front.writeMask || z.back.writeMask)) ? 2u : 0u);
+            bool same = sDsValid && sDsVA == z.depthVA && sDsSVA == z.stencilVA && sDsFlags == fl;
+            if (mtlLean >= 4 && sLean4OK && sJobHasTemplate && sBatchTrim && sDsValid) {
+                for (UInt32 k = 0; k < 6; k++) t[157 + k] = 0;   // MI_NOOP
+                if (same) for (UInt32 k = 0; k < 6; k++) t[304 + k] = 0;
+                else sLean4DepthKept++;
+                sLean4Stalls++;
+            }
+            sDsVA = z.depthVA; sDsSVA = z.stencilVA; sDsFlags = fl; sDsValid = true;
+        }
         RELOC_DRAW(t);
         if (fixed) {                                            // v0.70.21: fixed bases, pointers to this slot
             t[TPL_SBA_SURF] = BTP_VA | (kDrawCmds[TPL_SBA_SURF] & 0xFFF);
@@ -2675,7 +2707,7 @@ int IrisXeProbe::mtlRunDraw3D(const XeSpaceArgs *a, UInt32 *seqOut) {
     const UInt32 cap = capRing < capBuf ? capRing : capBuf;     // room for the epilogue
     // v0.70.20: debug.irisxe_queue (tpg bit 18): every job of the call in one of two slot sets, in turn; a job is
     // built while the one before still runs, and waits only for the job that used its set last
-    sQueueNow = mtlQueueOK && (a->tpg & (1u << 18));
+    sQueueNow = mtlQueueOK && (a->tpg & (1u << 19));   // v0.70.23: bit 19 (lean uses 16-18)
     UInt32 i = 0;
     while (i < cnt) {
         UInt32 grp = 0;
@@ -2696,6 +2728,7 @@ int IrisXeProbe::mtlRunDraw3D(const XeSpaceArgs *a, UInt32 *seqOut) {
         UInt32 n = mtlDrawPrologue();
         sJobHasTemplate = false;                                 // v0.56.8: a new job
         sFixedValid = false;                                     // v0.70.21: its first draw sends the bases
+        sDsValid = false;                                        // v0.70.23
         const UInt32 nPrologue = n, first = i;
         UInt32 drawsHere = 0, clearsHere = 0;
         UInt32 maxSlots = mtlBatchSlots >= 1 && mtlBatchSlots <= XE_BATCH_SLOTS ? mtlBatchSlots : XE_BATCH_SLOTS;
@@ -2703,8 +2736,8 @@ int IrisXeProbe::mtlRunDraw3D(const XeSpaceArgs *a, UInt32 *seqOut) {
         { UInt32 want = (a->tpg >> 8) & 0xFF; if (want >= 1 && want <= XE_BATCH_SLOTS) maxSlots = want; }
         const bool smart = (a->tpg & 2) != 0;               // v0.63.1: debug.irisxe_flush=1
         mtlPSTest = (a->tpg >> 2) & 7;                       // v0.63.2: debug.irisxe_pstest (the test program only)
-        mtlLean = (a->tpg >> 16) & 3;                        // v0.70.17: debug.irisxe_lean
-        sFixedNow = sFixedOK && mtlLean == 3;                // v0.70.21: level 3 = 2 + fixed base addresses
+        mtlLean = (a->tpg >> 16) & 7;                        // v0.70.17: debug.irisxe_lean (v0.70.23: 3 bits)
+        sFixedNow = sFixedOK && mtlLean >= 3;                // v0.70.21: level 3 = 2 + fixed base addresses
         sWrN = 0; sRdN = 0;
         for (UInt32 slot = 0; i < cnt && slot < maxSlots; slot++) {
             const XeDrawDesc *d = &ds[i];
@@ -2962,6 +2995,8 @@ int IrisXeProbe::mtlJobFinished(UInt32 seq, uint64_t tIn, uint64_t t0_, uint64_t
             if (o < sizeof(t)) o += snprintf(t + o, sizeof(t) - o, " | v0.70.17 lean %u (%s): %llu draws", mtlLean, sLeanOK ? "template ok" : "template differs - off", sLeanTrims);
             if (o < sizeof(t)) o += snprintf(t + o, sizeof(t) - o, " | v0.70.21 fixed bases %s: %llu draws, %llu without their own base change",
                                              !sFixedOK ? (sFixedOffAfterHang ? "OFF after a GPU reset" : "unavailable") : sFixedNow ? "on" : "off (lean 3 turns it on)", sFixedDraws, sFixedSBASkipped);
+            if (o < sizeof(t)) o += snprintf(t + o, sizeof(t) - o, " | v0.70.23 lean 4 %s: %llu draws without the 2 stalls (%llu kept the depth one: buffers changed)",
+                                             !sLean4OK ? "unavailable or OFF after a GPU reset" : mtlLean >= 4 ? "on" : "off", sLean4Stalls, sLean4DepthKept);
             if (o < sizeof(t)) snprintf(t + o, sizeof(t) - o, " | v0.68.37 job end seen by spinning: %llu, slept: %llu", sSpinHits, sSpinMiss);
             setProperty("IrisXe-DrawPhases", t);
             mtlQueuePublish();                                  // v0.70.20
@@ -3165,7 +3200,7 @@ IOReturn IrisXeProbe::mtlSpaceOp(UInt32 op, void *argp) {
     case kXeSpaceCompute: {
         IOLockLock(mtlJobLock);
         // v0.70.20: queued draws of the same space go on behind the running job (their slot sets keep them apart)
-        if (op == kXeSpaceDraw && mtlQueueOK && (a->tpg & (1u << 18)) && mtlCur == a->space && !gpuHung) mtlRetireAsync();
+        if (op == kXeSpaceDraw && mtlQueueOK && (a->tpg & (1u << 19)) && mtlCur == a->space && !gpuHung) mtlRetireAsync();
         else mtlFinishAsync();
         int err = 0;
         if (!mtlSwitchSpace(a->space, &err)) {

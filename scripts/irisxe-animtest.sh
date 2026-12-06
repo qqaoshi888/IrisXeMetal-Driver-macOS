@@ -1,9 +1,9 @@
 #!/bin/bash
-# IrisXe animation test (v0.70.22). Measures how smooth window animations are and tests the next speed fix, in one run.
+# IrisXe animation test (v0.70.23). Measures how smooth window animations are and tests the next speed fix, in one run.
 # It opens a Finder window and minimizes / restores it 6 times by itself (the Dock "genie" animation), three times:
-#   round 1: the current default (debug.irisxe_lean=2)
-#   round 2: fixed base addresses - no GPU stop for a base change before every draw (debug.irisxe_lean=3)
-#   round 3: fixed base addresses + WindowServer's draws merged into bigger jobs (debug.irisxe_wsmerge=1)
+#   round 1: the current default (debug.irisxe_lean=3: fixed base addresses)
+#   round 2: no GPU stops between draws at all (debug.irisxe_lean=4)
+#   round 3: no stops + WindowServer's draws merged into bigger jobs (debug.irisxe_wsmerge=1)
 # Everything is put back afterwards.
 # For each round: frames per second, the GPU clock, a timeline of every step of the first 3 cycles (each GPU job,
 # copy, hand-over to the screen, screen refresh), and in round 1 where WindowServer spends its CPU time.
@@ -75,21 +75,21 @@ round() {   # $1 = number, $2 = name
 echo "== round 1 of 3: the current default (don't touch anything)..."
 sysctl debug.irisxe_wsmerge=0 > /dev/null 2>&1
 sysctl debug.irisxe_queue=0 > /dev/null 2>&1
-sysctl debug.irisxe_lean=2 > /dev/null 2>&1
+sysctl debug.irisxe_lean=3 > /dev/null 2>&1
 if [ -n "$WS" ]; then sample "$WS" 10 1 -mayDie -file "$OUT/windowserver-sample.txt" > /dev/null 2>&1 & fi
 SP=$!
 top -l 4 -s 3 -n 12 -o cpu -stats pid,command,cpu,threads > "$OUT/top.txt" &
 TP=$!
-round 1 "current default (lean 2, batch $BATCH0, merge 0)"
+round 1 "current default (lean 3, batch $BATCH0, merge 0)"
 wait $SP $TP 2>/dev/null
 
-echo "== round 2 of 3: fixed base addresses (don't touch anything)..."
-sysctl debug.irisxe_lean=3 > /dev/null 2>&1
-round 2 "lean 3 (fixed bases), merge 0"
-echo "== round 3 of 3: fixed base addresses + merged draws (don't touch anything)..."
+echo "== round 2 of 3: no GPU stops between draws (don't touch anything)..."
+sysctl debug.irisxe_lean=4 > /dev/null 2>&1
+round 2 "lean 4 (no stops), merge 0"
+echo "== round 3 of 3: no stops + merged draws (don't touch anything)..."
 sysctl debug.irisxe_wsmerge=1 > /dev/null 2>&1
-round 3 "lean 3 (fixed bases), merge 1"
-sysctl debug.irisxe_lean="${LEAN0:-2}" > /dev/null 2>&1
+round 3 "lean 4 (no stops), merge 1"
+sysctl debug.irisxe_lean="${LEAN0:-3}" > /dev/null 2>&1
 sysctl debug.irisxe_queue="${QUEUE0:-0}" > /dev/null 2>&1
 sysctl debug.irisxe_wsmerge="${MERGE0:-0}" > /dev/null 2>&1
 echo "lean put back to $(sysctl -n debug.irisxe_lean 2>/dev/null), queue to $(sysctl -n debug.irisxe_queue 2>/dev/null), wsmerge to $(sysctl -n debug.irisxe_wsmerge 2>/dev/null)" >> "$OUT/info.txt"

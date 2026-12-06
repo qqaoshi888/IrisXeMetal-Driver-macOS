@@ -292,7 +292,7 @@ SYSCTL_PROC(_debug, OID_AUTO, irisxe_async, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
 // sudo sysctl debug.irisxe_batch=N - up to N draws (1..8) per GPU job; 0 = IrisXeCore's default (4).
 // Boot-args -irisxeflush / irisxebatch=N start with them.
 int gIrisXeFlush = -1, gIrisXeBatch = -1;
-int gIrisXeLean = 2;                          // v0.70.17: debug.irisxe_lean 0-2; v0.70.18: 2 by default (test 5 Dec: 24.8 -> 26.0 fps, nothing broken)
+int gIrisXeLean = 3;                          // v0.70.23: default 3 (fixed base addresses worked 6 Dec, GPU time per draw 44 -> 25 us)
 int gIrisXeQueue = 0;                         // v0.70.20: debug.irisxe_queue 0/1 (test; off by default)
 int gIrisXePSTest = 0;
 UInt32 IrisXeDrawFlags() {
@@ -323,8 +323,8 @@ UInt32 IrisXeDrawFlags() {
         }
     }
     batchNow = gIrisXeBatch < 0 ? 0 : (UInt32)gIrisXeBatch;
-    UInt32 f = (gIrisXeFlush > 0 ? 2u : 0u) | (batchNow << 8) | ((UInt32)(gIrisXeLean & 3) << 16);   // v0.70.17: lean
-    if (gIrisXeQueue == 1) f |= 1u << 18;                    // v0.70.20: debug.irisxe_queue
+    UInt32 f = (gIrisXeFlush > 0 ? 2u : 0u) | (batchNow << 8) | ((UInt32)(gIrisXeLean & 7) << 16);   // v0.70.17: lean (v0.70.23: 3 bits)
+    if (gIrisXeQueue == 1) f |= 1u << 19;                    // v0.70.20: debug.irisxe_queue (v0.70.23: bit 19)
     if (gIrisXePSTest > 0) {                                  // v0.63.2: only for the test program's own draws
         char nm[32] = {};
         proc_selfname(nm, sizeof(nm));
@@ -421,12 +421,12 @@ static int sysctlLean SYSCTL_HANDLER_ARGS {
     int v = gIrisXeLean;
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr) return err;
-    if (v < 0 || v > 3) return EINVAL;
+    if (v < 0 || v > 4) return EINVAL;
     gIrisXeLean = v;
     return 0;
 }
 SYSCTL_PROC(_debug, OID_AUTO, irisxe_lean, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlLean, "I",
-            "0: every draw stalls the GPU as before, 1: fewer stalls in a job's later draws, 2: also none after each draw, 3: 2 + fixed base addresses (no base change per draw, v0.70.21)");
+            "0: every draw stalls the GPU as before, 1: fewer stalls in a job's later draws, 2: also none after each draw, 3: 2 + fixed base addresses (no base change per draw, v0.70.21), 4: 3 + no stalls between draws (v0.70.23)");
 // v0.70.15: sudo sysctl debug.irisxe_wspipe=0/1 - WindowServer's draw jobs don't wait for each other (IrisXeAccelMachines)
 extern int gIrisXeWsPipe;
 static int sysctlWsPipe SYSCTL_HANDLER_ARGS {
