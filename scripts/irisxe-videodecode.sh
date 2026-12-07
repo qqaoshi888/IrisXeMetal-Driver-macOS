@@ -16,6 +16,43 @@ if [ "$1" = prepare ]; then
     echo "Hardware video decoding is on at every boot - no 'prepare' needed. Just run: sudo bash irisxe-videodecode.sh"
     exit 0
 fi
+# v0.70.28: sudo bash irisxe-videodecode.sh qt movie.mp4
+#   Why does QuickTime Player decode in software? Plays the movie 5 s each way with our tool (video outputs in three
+#   formats, AVPlayerLayer in a window, under a Metal layer) counting our hardware jobs, then QuickTime Player itself
+#   (opened and played by AppleScript, 8 s) with the decoder log recorded. No restart. About 1 minute; QuickTime opens
+#   and closes by itself - don't touch anything.
+if [ "$1" = qt ]; then
+    U=$(stat -f %Su /dev/console)
+    MOVIE="$2"
+    if [ -z "$MOVIE" ] || [ ! -f "$MOVIE" ]; then echo "Name a movie file: sudo bash irisxe-videodecode.sh qt ~/Downloads/movie.mp4 (drag the file into Terminal)"; exit 1; fi
+    OUT="irisxe-videoqt-$(date +%H%M%S)"
+    mkdir -p "$OUT"; chown "$U" "$OUT"
+    chmod +x ./irisxe-vtdecode; xattr -c ./irisxe-vtdecode 2>/dev/null
+    vjobs() { ioreg -l -w0 | grep -o '"IrisXe-VideoDecode" = "[^"]*"' | head -1 | sed -E 's/.*jobs run ([0-9]+).*/\1/'; }
+    { sw_vers; kextstat 2>/dev/null | grep -i irisxe | awk '{print $6, $7}'; ioreg -l -w0 | grep -oE '"IrisXe-(Video|VideoDecode)" = "[^"]*"'; } > "$OUT/info.txt"
+    echo "1/2 our tool, 5 playback ways (about 30 seconds)..."
+    sudo -u "$U" ./irisxe-vtdecode --paths "$MOVIE" 2>&1 | tee "$OUT/paths.txt"
+    echo "2/2 QuickTime Player itself (about 15 seconds, it opens and closes by itself)..."
+    log stream --level debug --style compact --predicate 'subsystem BEGINSWITH "com.apple.coremedia" OR subsystem BEGINSWITH "com.apple.videotoolbox" OR subsystem BEGINSWITH "com.apple.gva" OR process == "VTDecoderXPCService" OR senderImagePath CONTAINS "AppleGVA" OR senderImagePath CONTAINS "IrisXe"' > "$OUT/qt-log.txt" 2>&1 &
+    LP=$!
+    sleep 1
+    J0=$(vjobs)
+    sudo -u "$U" open -a "QuickTime Player" "$MOVIE"
+    sleep 3
+    sudo -u "$U" osascript -e 'tell application "QuickTime Player" to play document 1' > /dev/null 2>&1
+    sleep 2
+    top -l 3 -s 2 -n 8 -o cpu -stats command,cpu > "$OUT/qt-cpu.txt" 2>&1
+    J1=$(vjobs)
+    sudo -u "$U" osascript -e 'tell application "QuickTime Player" to quit' > /dev/null 2>&1
+    sleep 1
+    kill $LP 2>/dev/null
+    if [ -n "$J0" ] && [ -n "$J1" ] && [ "$J1" -gt "$J0" ]; then R="HARDWARE"; else R="software"; fi
+    echo "    QuickTime Player: hardware jobs $J0 -> $J1: $R" | tee -a "$OUT/paths.txt"
+    ioreg -l -w0 | grep -oE '"IrisXe-(VideoDecode|VideoEngine)" = "[^"]*"' >> "$OUT/info.txt"
+    chown -R "$U" "$OUT"; zip -qr "$OUT.zip" "$OUT" && chown "$U" "$OUT.zip"
+    echo; echo "== done: send $OUT.zip (in $(pwd))"
+    exit 0
+fi
 # v0.70.7: sudo bash irisxe-videodecode.sh choice [movie.mp4]
 #   QuickTime decoded an H.264 movie in software although our hardware decoder decodes the same file bit-exact.
 #   This shows which decoder VideoToolbox picks when hardware is only allowed (not required), the GPU ids involved,

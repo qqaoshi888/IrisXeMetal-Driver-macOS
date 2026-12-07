@@ -19,6 +19,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#import <AppKit/AppKit.h>
 #include <stdatomic.h>
 
 // v0.68.3: VideoToolbox's decoder list (exported, not in the public headers)
@@ -347,10 +348,93 @@ static int choiceMain(int argc, char **argv) {
     _exit(0);
 }
 
+// ---------------------------------------------------------------- v0.70.28: --paths
+// QuickTime Player decoded in software (0 hardware jobs, VTDecoderXPCService ~20% CPU) although every VideoToolbox
+// session and AVPlayer + a video output picked our hardware decoder (--choice, 3 Dec). The difference must be in how
+// QuickTime shows the picture. Each path plays the movie for 5 s and counts our hardware jobs:
+//   1 AVPlayer + video output, 420v (as --choice)       2 AVPlayer + video output, BGRA (a converted picture)
+//   3 AVPlayer + video output, no format asked          4 AVPlayerLayer in a window (how QuickTime shows video)
+//   5 AVPlayerLayer, layer in a Metal-backed window (CAMetalLayer parent)
+// QuickTime Player itself is played by the script (AppleScript) with the decoder log recorded.
+static void pathOutput(const char *what, NSString *movie, NSDictionary *attrs) {
+    long j0 = jobsRun();
+    AVPlayerItem *it = [AVPlayerItem playerItemWithURL:[NSURL fileURLWithPath:movie]];
+    AVPlayerItemVideoOutput *vo = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:attrs];
+    [it addOutput:vo];
+    AVPlayer *pl = [AVPlayer playerWithPlayerItem:it];
+    pl.muted = YES;
+    [pl play];
+    int got = 0; OSType fmt = 0;
+    for (int i = 0; i < 100; i++) {
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        CMTime t = [vo itemTimeForHostTime:CACurrentMediaTime()];
+        if ([vo hasNewPixelBufferForItemTime:t]) {
+            CVPixelBufferRef pb = [vo copyPixelBufferForItemTime:t itemTimeForDisplay:NULL];
+            if (pb) { got++; fmt = CVPixelBufferGetPixelFormatType(pb); CVPixelBufferRelease(pb); }
+        }
+    }
+    [pl pause];
+    long j1 = jobsRun();
+    printf("    %-46s %3d pictures (%c%c%c%c), hardware jobs %ld -> %ld: %s\n", what, got,
+           (fmt >> 24) & 0xFF ?: '-', (fmt >> 16) & 0xFF ?: '-', (fmt >> 8) & 0xFF ?: '-', fmt & 0xFF ?: '-', j0, j1,
+           j0 >= 0 && j1 > j0 ? "HARDWARE" : "software");
+    fflush(stdout);
+}
+static void pathLayer(const char *what, NSString *movie, BOOL metalParent) {
+    long j0 = jobsRun();
+    NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(100, 100, 640, 360)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    w.title = @"irisxe-vtdecode";
+    NSView *v = w.contentView;
+    v.wantsLayer = YES;
+    CALayer *parent = v.layer;
+    if (metalParent) {
+        CAMetalLayer *ml = [CAMetalLayer layer];
+        ml.device = MTLCreateSystemDefaultDevice();
+        ml.frame = v.bounds;
+        [v.layer addSublayer:ml];
+        parent = ml;
+    }
+    AVPlayer *pl = [AVPlayer playerWithURL:[NSURL fileURLWithPath:movie]];
+    pl.muted = YES;
+    AVPlayerLayer *pll = [AVPlayerLayer playerLayerWithPlayer:pl];
+    pll.frame = v.bounds;
+    [parent addSublayer:pll];
+    [w makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    [pl play];
+    for (int i = 0; i < 100; i++) [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+    [pl pause];
+    BOOL ready = pll.readyForDisplay;
+    long j1 = jobsRun();
+    [w orderOut:nil];
+    printf("    %-46s ready %s, hardware jobs %ld -> %ld: %s\n", what, ready ? "yes" : "no", j0, j1,
+           j0 >= 0 && j1 > j0 ? "HARDWARE" : "software");
+    fflush(stdout);
+}
+static int pathsMain(int argc, char **argv) {
+    NSString *movie = argc > 2 && argv[2][0] ? @(argv[2]) : nil;
+    if (!movie) { printf("--paths needs a movie file\n"); return 1; }
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    [NSApp finishLaunching];
+    printf("irisxe-vtdecode --paths: %s\n", movie.lastPathComponent.UTF8String);
+    pathOutput("1 AVPlayer + video output, 420v:", movie,
+               @{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) });
+    pathOutput("2 AVPlayer + video output, BGRA:", movie,
+               @{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA) });
+    pathOutput("3 AVPlayer + video output, any format:", movie, nil);
+    pathLayer("4 AVPlayerLayer in a window (QuickTime's way):", movie, NO);
+    pathLayer("5 AVPlayerLayer under a Metal layer:", movie, YES);
+    fflush(stdout);
+    _exit(0);
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc > 1 && !strcmp(argv[1], "--compare")) return compareMain(argc, argv);
         if (argc > 1 && !strcmp(argv[1], "--choice")) return choiceMain(argc, argv);
+        if (argc > 1 && !strcmp(argv[1], "--paths")) return pathsMain(argc, argv);    // v0.70.28
         int limit = argc > 1 ? atoi(argv[1]) : 20;
         if (limit < 3) limit = 3;
         printf("irisxe-vtdecode: VTIsHardwareDecodeSupported(H.264) = %d, (HEVC) = %d\n",
