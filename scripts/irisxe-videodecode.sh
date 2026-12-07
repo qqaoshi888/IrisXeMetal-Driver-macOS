@@ -16,7 +16,7 @@ if [ "$1" = prepare ]; then
     echo "Hardware video decoding is on at every boot - no 'prepare' needed. Just run: sudo bash irisxe-videodecode.sh"
     exit 0
 fi
-# v0.70.31: sudo bash irisxe-videodecode.sh safari movie.mp4
+# v0.70.31: sudo bash irisxe-videodecode.sh safari movie.mp4  (v0.70.31b: log show + lsof)
 #   Does Safari decode on the GPU? Checks the app list (NVRAM irisxe-apps -> IrisXe-Apps, must name
 #   com.apple.WebKit.GPU and be active since the last restart), opens the movie in Safari for 12 s, counts our
 #   hardware jobs, and records what our Metal driver and Safari's sandbox say in Safari's video process.
@@ -44,22 +44,30 @@ if [ "$1" = safari ]; then
            exit 1 ;;
     esac
     echo "Playing the movie in Safari for 12 seconds - don't touch anything..."
-    log stream --level debug --style compact --predicate 'eventMessage CONTAINS "IrisXeMTL" OR eventMessage CONTAINS "com.apple.WebKit.GPU" OR process == "com.apple.WebKit.GPU" OR subsystem BEGINSWITH "com.apple.videotoolbox"' > "$OUT/safari-log.txt" 2>&1 &
-    LP=$!
-    sleep 1
+    # Safari's video process may not send messages to a live 'log stream' (its sandbox blocks diagnosticd), so the
+    # saved log is read afterwards with 'log show', and the libraries loaded in that process are listed with lsof.
+    T0=$(date "+%Y-%m-%d %H:%M:%S")
     J0=$(vjobs)
     sudo -u "$U" open -a Safari "$MOVIE"
-    sleep 12
+    sleep 6
+    GP=$(pgrep -f 'WebKit.GPU.xpc' | tr '\n' ' ')
+    {
+        echo "Safari video process pids: ${GP:-none}"
+        for P in $GP; do lsof -p "$P" 2>/dev/null | awk '{print $NF}'; done | grep -iE 'GPUBundles|MTLDriver|GVA|VideoToolbox|VTDecoder|IrisXe|AppleIntel|AppleVA' | sort | uniq -c
+    } > "$OUT/gpu-process.txt"
+    sleep 6
     J1=$(vjobs)
-    top -l 2 -s 2 -n 8 -o cpu -stats command,cpu > "$OUT/cpu.txt" 2>&1
+    top -l 2 -s 2 -n 10 -o cpu -stats pid,command,cpu > "$OUT/cpu.txt" 2>&1
     sudo -u "$U" osascript -e 'tell application "Safari" to close current tab of front window' > /dev/null 2>&1
     sleep 1
-    kill $LP 2>/dev/null
+    log show --debug --info --style compact --start "$T0" --predicate 'process == "com.apple.WebKit.GPU" OR process == "VTDecoderXPCService" OR eventMessage CONTAINS "IrisXeMTL" OR subsystem BEGINSWITH "com.apple.videotoolbox" OR subsystem BEGINSWITH "com.apple.coremedia"' 2>&1 | grep -vE "IrisXeMTL: (draw|new|texture)" > "$OUT/safari-log.txt"
     if [ -n "$J0" ] && [ -n "$J1" ] && [ "$J1" -gt "$J0" ]; then R="HARDWARE (GPU)"; else R="software (processor)"; fi
     {
         echo "Safari: hardware jobs $J0 -> $J1: $R"
-        echo "our Metal driver in Safari's processes:"; grep -E "IrisXeMTL: (not )?enabled" "$OUT/safari-log.txt" | grep -i webkit | head -5
-        echo "sandbox denials in Safari's video process:"; grep -i "deny" "$OUT/safari-log.txt" | grep -i "WebKit.GPU" | sed -E 's/^.*(deny\([0-9]\) .*)$/\1/' | sort | uniq -c | sort -rn | head -15
+        echo "our Metal driver decisions:"; grep -E "IrisXeMTL: (not )?enabled" "$OUT/safari-log.txt" | sed -E 's/^.*IrisXeMTL: //' | sort | uniq -c
+        echo "libraries in Safari's video process:"; cat "$OUT/gpu-process.txt"
+        echo "messages from Safari's video process: $(grep -c 'com.apple.WebKit.GPU\[' "$OUT/safari-log.txt")"
+        echo "sandbox denials (not the log ones):"; log show --start "$T0" --predicate 'eventMessage CONTAINS "WebKit.GPU" AND eventMessage CONTAINS "deny"' 2>/dev/null | grep -v diagnosticd | sed -E 's/^.*(deny\([0-9]\) .*)$/\1/' | sort | uniq -c | sort -rn | head -15
     } | tee "$OUT/result.txt"
     chown -R "$U" "$OUT"; zip -qr "$OUT.zip" "$OUT" && chown "$U" "$OUT.zip"
     echo; echo "== done: send $OUT.zip (in $(pwd))"
