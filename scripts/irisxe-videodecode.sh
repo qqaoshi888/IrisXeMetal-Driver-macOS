@@ -16,6 +16,55 @@ if [ "$1" = prepare ]; then
     echo "Hardware video decoding is on at every boot - no 'prepare' needed. Just run: sudo bash irisxe-videodecode.sh"
     exit 0
 fi
+# v0.70.31: sudo bash irisxe-videodecode.sh safari movie.mp4
+#   Does Safari decode on the GPU? Checks the app list (NVRAM irisxe-apps -> IrisXe-Apps, must name
+#   com.apple.WebKit.GPU and be active since the last restart), opens the movie in Safari for 12 s, counts our
+#   hardware jobs, and records what our Metal driver and Safari's sandbox say in Safari's video process.
+#   No restart needed if the list is already active. Safari opens the movie and the tab is closed afterwards.
+if [ "$1" = safari ]; then
+    U=$(stat -f %Su /dev/console)
+    MOVIE="$2"
+    if [ -z "$MOVIE" ] || [ ! -f "$MOVIE" ]; then echo "Name a movie file: sudo bash irisxe-videodecode.sh safari (then drag the .mp4 into Terminal)"; exit 1; fi
+    OUT="irisxe-videosafari-$(date +%H%M%S)"
+    mkdir -p "$OUT"; chown "$U" "$OUT"
+    vjobs() { ioreg -l -w0 | grep -o '"IrisXe-VideoDecode" = "[^"]*"' | head -1 | sed -E 's/.*jobs run ([0-9]+).*/\1/'; }
+    {
+        sw_vers; kextstat 2>/dev/null | grep -i irisxe | awk '{print $6, $7}'
+        echo "NVRAM irisxe-apps: $(nvram irisxe-apps 2>/dev/null | cut -f2)"
+        echo "active list: $(ioreg -l -w0 | grep -o '"IrisXe-Apps" = "[^"]*"' | head -1)"
+    } > "$OUT/info.txt"
+    cat "$OUT/info.txt"
+    case "$(ioreg -l -w0 | grep -o '"IrisXe-Apps" = "[^"]*"' | head -1)" in
+        *com.apple.WebKit.GPU*) ;;
+        *) if nvram irisxe-apps 2>/dev/null | grep -q com.apple.WebKit.GPU; then
+               echo; echo "Safari is in NVRAM but not active yet: restart the Mac, then run this again."; exit 1
+           fi
+           echo; echo "Adding Safari's video process to the list. Restart the Mac, then run this again."
+           nvram irisxe-apps="$(nvram irisxe-apps 2>/dev/null | cut -f2) com.apple.WebKit.GPU"
+           exit 1 ;;
+    esac
+    echo "Playing the movie in Safari for 12 seconds - don't touch anything..."
+    log stream --level debug --style compact --predicate 'eventMessage CONTAINS "IrisXeMTL" OR eventMessage CONTAINS "com.apple.WebKit.GPU" OR process == "com.apple.WebKit.GPU" OR subsystem BEGINSWITH "com.apple.videotoolbox"' > "$OUT/safari-log.txt" 2>&1 &
+    LP=$!
+    sleep 1
+    J0=$(vjobs)
+    sudo -u "$U" open -a Safari "$MOVIE"
+    sleep 12
+    J1=$(vjobs)
+    top -l 2 -s 2 -n 8 -o cpu -stats command,cpu > "$OUT/cpu.txt" 2>&1
+    sudo -u "$U" osascript -e 'tell application "Safari" to close current tab of front window' > /dev/null 2>&1
+    sleep 1
+    kill $LP 2>/dev/null
+    if [ -n "$J0" ] && [ -n "$J1" ] && [ "$J1" -gt "$J0" ]; then R="HARDWARE (GPU)"; else R="software (processor)"; fi
+    {
+        echo "Safari: hardware jobs $J0 -> $J1: $R"
+        echo "our Metal driver in Safari's processes:"; grep -E "IrisXeMTL: (not )?enabled" "$OUT/safari-log.txt" | grep -i webkit | head -5
+        echo "sandbox denials in Safari's video process:"; grep -i "deny" "$OUT/safari-log.txt" | grep -i "WebKit.GPU" | sed -E 's/^.*(deny\([0-9]\) .*)$/\1/' | sort | uniq -c | sort -rn | head -15
+    } | tee "$OUT/result.txt"
+    chown -R "$U" "$OUT"; zip -qr "$OUT.zip" "$OUT" && chown "$U" "$OUT.zip"
+    echo; echo "== done: send $OUT.zip (in $(pwd))"
+    exit 0
+fi
 # v0.70.28: sudo bash irisxe-videodecode.sh qt movie.mp4
 #   Why does QuickTime Player decode in software? Plays the movie 5 s each way with our tool (video outputs in three
 #   formats, AVPlayerLayer in a window, under a Metal layer) counting our hardware jobs, then QuickTime Player itself
