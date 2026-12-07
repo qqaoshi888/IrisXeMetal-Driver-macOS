@@ -16,7 +16,7 @@ if [ "$1" = prepare ]; then
     echo "Hardware video decoding is on at every boot - no 'prepare' needed. Just run: sudo bash irisxe-videodecode.sh"
     exit 0
 fi
-# v0.70.31: sudo bash irisxe-videodecode.sh safari movie.mp4  (v0.70.31b: log show + lsof)
+# v0.70.31: sudo bash irisxe-videodecode.sh safari movie.mp4  (v0.70.31c: + sandbox rules, log since start)
 #   Does Safari decode on the GPU? Checks the app list (NVRAM irisxe-apps -> IrisXe-Apps, must name
 #   com.apple.WebKit.GPU and be active since the last restart), opens the movie in Safari for 12 s, counts our
 #   hardware jobs, and records what our Metal driver and Safari's sandbox say in Safari's video process.
@@ -55,6 +55,16 @@ if [ "$1" = safari ]; then
         echo "Safari video process pids: ${GP:-none}"
         for P in $GP; do lsof -p "$P" 2>/dev/null | awk '{print $NF}'; done | grep -iE 'GPUBundles|MTLDriver|GVA|VideoToolbox|VTDecoder|IrisXe|AppleIntel|AppleVA' | sort | uniq -c
     } > "$OUT/gpu-process.txt"
+    # v0.70.31c: Safari's own sandbox rules for its video process, and everything that process said about Metal / GPU
+    # devices since it started (our driver never loaded there: why?)
+    find /System/Volumes/Preboot/Cryptexes/App/System/Library/StagedFrameworks/Safari /System/Library/Frameworks/WebKit.framework \
+        /System/Library/PrivateFrameworks/WebKit.framework -name '*GPU*.sb' 2>/dev/null | while read -r F; do cp "$F" "$OUT/"; done
+    for P in $GP; do
+        PS=$(date -j -f "%a %b %d %T %Y" "$(ps -o lstart= -p "$P" | sed 's/  */ /g')" "+%Y-%m-%d %H:%M:%S" 2>/dev/null)
+        echo "pid $P started $PS" >> "$OUT/gpu-process.txt"
+        [ -n "$PS" ] && log show --debug --info --style compact --start "$PS" --predicate "processID == $P OR (eventMessage CONTAINS \"($P)\" AND eventMessage CONTAINS \"deny\")" 2>/dev/null \
+            | grep -iE 'metal|MTL|GPUBundle|IOAccel|IrisXe|device|deny|sandbox|videotoolbox|decoder|IOGVA|AppleGVA' | grep -v diagnosticd | head -400 > "$OUT/gpu-process-$P-start.txt"
+    done
     sleep 6
     J1=$(vjobs)
     top -l 2 -s 2 -n 10 -o cpu -stats pid,command,cpu > "$OUT/cpu.txt" 2>&1
