@@ -71,6 +71,8 @@ static bool sLeanOK;                          // v0.70.17 (below)
 static bool mtlLeanTemplateOK();
 static bool sFixedOK;                         // v0.70.21: fixed base addresses possible (below)
 static bool sLean4OK;                         // v0.70.23 (below)
+static bool sNpOK, sNpValid;                  // v0.70.25 (below)
+static bool mtlNpTemplateOK();
 static bool mtlLean4TemplateOK();
 static bool mtlFixedTemplateOK();
 static bool sFixedNow, sFixedValid;           // v0.70.21: this call uses it / a fixed SBA is in effect in the job
@@ -244,6 +246,8 @@ static UInt32 sFFThreadMode;                         // GEN7_FF_THREAD_MODE (0x2
 static bool sLastJobIsDraw;
 static UInt32 sQBuf[R_RING_BYTES / 4 / 2];       // v0.70.20: the kept (queued) draw job (rcsQPend)
 static bool sQueueNow;                            // v0.70.20: the draw call being run uses the queue (tpg bit 18)
+static bool sFillReadNow;                         // v0.70.27: debug.irisxe_fillread (tpg bit 20), see the blend state
+static UInt64 sFillReadDraws;
 #define GGTT_BASE           0x800000
 #define GFX_FLSH_CNTL       0x101008
 #define FB_GPU_VA           0x30000000ULL        // v0.49.2: was 0x10000000, now above the Metal range
@@ -373,6 +377,9 @@ bool IrisXeProbe::gpuStart(IOPCIDevice *pci) {
     sBatchTrim = mtlBatchTrimOK() && !PE_parse_boot_argn("-irisxebatchfull", nullptr, 0);   // v0.56.8
     sLeanOK = mtlLeanTemplateOK();                                                         // v0.70.17
     sLean4OK = sLeanOK && mtlLean4TemplateOK() && !PE_parse_boot_argn("-irisxenolean4", nullptr, 0);   // v0.70.23
+    // v0.70.25 lean 5; v0.70.26: off for good - leaving out the drawing rectangle / depth packets broke the pictures
+    // (6 Dec: draws clipped to ~1000 pixels, menu bar and Dock missing). Kept only behind -irisxelean5 for research.
+    sNpOK = sLean4OK && mtlNpTemplateOK() && PE_parse_boot_argn("-irisxelean5", nullptr, 0);
     sFixedOK = sLeanOK && btpVA && mtlBatchOK && mtlFixedTemplateOK() && !PE_parse_boot_argn("-irisxenofixed", nullptr, 0);   // v0.70.21
     rcsOn = rcsVA && !PE_parse_boot_argn("-irisxenorcs", nullptr, 0);
     cptWanted = rcsOn && PE_parse_boot_argn("-irisxecompute", nullptr, 0);
@@ -1209,6 +1216,7 @@ bool IrisXeProbe::gpuResetGated() {
     // everything after a reset is like after a wake: fresh rings, contexts, page tables, registers
     if (sFixedNow && sFixedOK) { sFixedOK = false; sFixedOffAfterHang++; }   // v0.70.22: never twice
     if (mtlLean >= 4 && sLean4OK) sLean4OK = false;                         // v0.70.23: the same for lean 4
+    if (mtlLean >= 5 && sNpOK) sNpOK = false;                               // v0.70.25: and lean 5
     gpuBusy = false;
     rcsQPend = false;                                           // v0.70.20
     gpuBusyMS = 0;
@@ -2067,6 +2075,26 @@ static void leanTrim(UInt32 *t, UInt32 level, bool later) {
 // Draws then overlap on the GPU; a draw that reads what an earlier one drew still gets the barrier before it
 // (smart flushing), and the job's end still flushes and stalls.
 static UInt64 sLean4Stalls, sLean4DepthKept;
+// v0.70.25: lean 5 = 4 + non-pipelined state only when it changed. The drawing rectangle and the depth, stencil,
+// hierarchical depth and clear-value packets are "non-pipelined" on Gen12: the command streamer waits until the
+// whole pipeline is idle before it takes one - an implicit full stall, and every draw sent all five. iris sends
+// them only when the framebuffer / depth buffer changes. Here: a job's later draw leaves out a packet whose dwords
+// are the same as the draw before it in the job (the GPU keeps that state within the job); never after a clear,
+// which sets its own (sNpValid).
+#define NP_RECT    113
+#define NP_DEPTH   310
+#define NP_STENCIL 318
+#define NP_HIZ     326
+#define NP_CLEARP  331
+static UInt32 sNpPrev[369];
+static UInt64 sNpSkipped;
+static bool mtlNpTemplateOK() {
+    return sizeof(kDrawCmds) / 4 == 369 && kDrawCmds[NP_RECT] == 0x79000002 && (kDrawCmds[NP_DEPTH] >> 16) == 0x7805 &&
+           (kDrawCmds[NP_DEPTH] & 0xFF) == 6 && (kDrawCmds[NP_STENCIL] >> 16) == 0x7806 && (kDrawCmds[NP_STENCIL] & 0xFF) == 6 &&
+           (kDrawCmds[NP_HIZ] >> 16) == 0x7807 && (kDrawCmds[NP_HIZ] & 0xFF) == 3 &&
+           (kDrawCmds[NP_CLEARP] >> 16) == 0x7804 && (kDrawCmds[NP_CLEARP] & 0xFF) == 1 &&
+           NP_RECT < D_AT_VB && NP_DEPTH >= D_AT_INST;   // the rectangle is in the first part, the rest in the last
+}
 static bool mtlLean4TemplateOK() {
     return (kDrawCmds[157] >> 16) == 0x7a00 && (kDrawCmds[157] & 0xFF) == 4 && (kDrawCmds[163] >> 16) == 0x7810 &&
            (kDrawCmds[304] >> 16) == 0x7a00 && (kDrawCmds[304] & 0xFF) == 4 && (kDrawCmds[310] >> 16) == 0x7805 &&
@@ -2296,12 +2324,44 @@ int IrisXeProbe::mtlBuildDraw(const XeDrawDesc *d, volatile UInt32 *base, UInt32
             dy[(DYN_BLEND) / 4 + BLS_LENGTH + 2 * k] = e[0];
             dy[(DYN_BLEND) / 4 + BLS_LENGTH + 2 * k + 1] = e[1];
         }
+        // v0.70.27: "fill read" (debug.irisxe_fillread). The fill-rate test (irisxe-pstest, 7 Dec) wrote plain BGRA8 pixels
+        // at 3.5 Gpixels/s but 5.8 with blending one / blend colour (0,0,0,0): when the GPU reads the old pixels first,
+        // its render cache holds whole 64-byte lines and writes them back whole; plain SIMD8 writes are half lines.
+        // So a draw without blending into 8-bit UNORM targets blends src * 1 + dst * 0 instead: the same pixels
+        // ("picture ok" in the test), only faster. Only when no target of the draw blends (the blend colour is shared).
+        bool anyBlend = false;
+        for (UInt32 k = 0; k < d->nrt && k < XE_DRAW_MAX_RT; k++) if (d->blend[k].enable) anyBlend = true;
+        bool fillRead = sFillReadNow && !anyBlend && d->nrt > 0;
+        for (UInt32 k = 0; k < d->nrt && k < XE_DRAW_MAX_RT && fillRead; k++) {
+            UInt32 f = d->rt[k].format;
+            if (f != 0x0C0 && f != 0x0C1 && f != 0x0C7 && f != 0x0C8 && f != 0x0E9 && f != 0x0EA && f != 0x0EB) fillRead = false;
+        }
+        if (fillRead) {
+            for (UInt32 k = 0; k < d->nrt && k < XE_DRAW_MAX_RT; k++) {
+                volatile UInt32 *e = &dy[(DYN_BLEND) / 4 + BLS_LENGTH + 2 * k];
+                UInt32 ee[2] = { e[0], e[1] };
+                dpatch(ee, 0, BLE_ENABLE, 1);
+                dpatch(ee, 0, BLE_SRC, GEN_BLENDFACTOR_ONE); dpatch(ee, 0, BLE_DST, 7u);   // CONST_COLOR
+                dpatch(ee, 0, BLE_FUNC, 0);                                                  // ADD
+                dpatch(ee, 0, BLE_SRCA, GEN_BLENDFACTOR_ONE); dpatch(ee, 0, BLE_DSTA, 8u);  // CONST_ALPHA
+                dpatch(ee, 0, BLE_FUNCA, 0);
+                e[0] = ee[0]; e[1] = ee[1];
+            }
+            psbOn = true; psb[0] = GEN_BLENDFACTOR_ONE; psb[1] = 7u; psb[2] = GEN_BLENDFACTOR_ONE; psb[3] = 8u;
+            sFillReadDraws++;
+        }
         if (indep) { UInt32 h[1] = { hdr }; dpatch(h, 0, BLS_INDEP, 1); hdr = h[0]; }
         dy[DYN_BLEND / 4] = hdr;
         { UInt32 p_[2] = { CCS_BLEND_R }; dy[DYN_CC / 4 + p_[0]] = d->blendColor[0]; }
         { UInt32 p_[2] = { CCS_BLEND_G }; dy[DYN_CC / 4 + p_[0]] = d->blendColor[1]; }
         { UInt32 p_[2] = { CCS_BLEND_B }; dy[DYN_CC / 4 + p_[0]] = d->blendColor[2]; }
         { UInt32 p_[2] = { CCS_BLEND_A }; dy[DYN_CC / 4 + p_[0]] = d->blendColor[3]; }
+        if (fillRead) {                                         // v0.70.27: the blend colour (0,0,0,0)
+            { UInt32 p_[2] = { CCS_BLEND_R }; dy[DYN_CC / 4 + p_[0]] = 0; }
+            { UInt32 p_[2] = { CCS_BLEND_G }; dy[DYN_CC / 4 + p_[0]] = 0; }
+            { UInt32 p_[2] = { CCS_BLEND_B }; dy[DYN_CC / 4 + p_[0]] = 0; }
+            { UInt32 p_[2] = { CCS_BLEND_A }; dy[DYN_CC / 4 + p_[0]] = 0; }
+        }
         UInt32 x0 = d->scissor[0], y0 = d->scissor[1], x1 = d->scissor[2], y1 = d->scissor[3];
         if (x1 > d->width) x1 = d->width;
         if (y1 > d->height) y1 = d->height;
@@ -2332,6 +2392,7 @@ int IrisXeProbe::mtlBuildDraw(const XeDrawDesc *d, volatile UInt32 *base, UInt32
         RELOC_CLEAR(c);
         sFixedValid = false;                                    // v0.70.21: the clear sets its own bases
         sDsValid = false;                                       // v0.70.23: and its own depth buffer
+        sNpValid = false;                                       // v0.70.25: rectangle, depth / stencil packets
         DP(c, 0, RC_RECT_XMAX, d->width - 1);
         DP(c, 0, RC_RECT_YMAX, d->height - 1);
         // address / offset fields hold the address itself: value << shift must give it back (>> shift here)
@@ -2349,6 +2410,7 @@ int IrisXeProbe::mtlBuildDraw(const XeDrawDesc *d, volatile UInt32 *base, UInt32
         RELOC_CLEAR(c);
         sFixedValid = false;                                    // v0.70.21
         sDsValid = false;                                       // v0.70.23
+        sNpValid = false;                                       // v0.70.25
         DP(c, 0, RC_RECT_XMAX, d->width - 1);
         DP(c, 0, RC_RECT_YMAX, d->height - 1);
         DP(c, 0, RC_CPS_ADDR, (dynVA + DYN_CLEAR) >> 5);
@@ -2502,6 +2564,17 @@ int IrisXeProbe::mtlBuildDraw(const XeDrawDesc *d, volatile UInt32 *base, UInt32
         if (n + need > cap) return -7;
         UInt32 *c = sDrawBuf + n;
         UInt32 m = 0;
+        {   // v0.70.25: lean 5 (below): non-pipelined state only when it changed
+            static const UInt16 at[] = { NP_RECT, NP_DEPTH, NP_STENCIL, NP_HIZ, NP_CLEARP }, len[] = { 4, 8, 8, 5, 3 };
+            const bool later = mtlLean >= 5 && sNpOK && sNpValid && sJobHasTemplate && sBatchTrim;
+            for (UInt32 r = 0; r < 5; r++) {
+                bool same = later;
+                for (UInt32 k = 0; k < len[r] && same; k++) same = t[at[r] + k] == sNpPrev[at[r] + k];
+                for (UInt32 k = 0; k < len[r]; k++) sNpPrev[at[r] + k] = t[at[r] + k];
+                if (same) { for (UInt32 k = 0; k < len[r]; k++) t[at[r] + k] = 0; sNpSkipped++; }   // MI_NOOP
+            }
+            sNpValid = true;
+        }
         for (UInt32 i = 0; i < D_AT_VB; i++) c[m++] = t[i];
         trimRepeat(c);                                          // v0.56.8
         if (d->nvb) {
@@ -2708,6 +2781,7 @@ int IrisXeProbe::mtlRunDraw3D(const XeSpaceArgs *a, UInt32 *seqOut) {
     // v0.70.20: debug.irisxe_queue (tpg bit 18): every job of the call in one of two slot sets, in turn; a job is
     // built while the one before still runs, and waits only for the job that used its set last
     sQueueNow = mtlQueueOK && (a->tpg & (1u << 19));   // v0.70.23: bit 19 (lean uses 16-18)
+    sFillReadNow = (a->tpg & (1u << 20)) != 0;          // v0.70.27
     UInt32 i = 0;
     while (i < cnt) {
         UInt32 grp = 0;
@@ -2729,6 +2803,7 @@ int IrisXeProbe::mtlRunDraw3D(const XeSpaceArgs *a, UInt32 *seqOut) {
         sJobHasTemplate = false;                                 // v0.56.8: a new job
         sFixedValid = false;                                     // v0.70.21: its first draw sends the bases
         sDsValid = false;                                        // v0.70.23
+        sNpValid = false;                                        // v0.70.25
         const UInt32 nPrologue = n, first = i;
         UInt32 drawsHere = 0, clearsHere = 0;
         UInt32 maxSlots = mtlBatchSlots >= 1 && mtlBatchSlots <= XE_BATCH_SLOTS ? mtlBatchSlots : XE_BATCH_SLOTS;
@@ -2997,6 +3072,9 @@ int IrisXeProbe::mtlJobFinished(UInt32 seq, uint64_t tIn, uint64_t t0_, uint64_t
                                              !sFixedOK ? (sFixedOffAfterHang ? "OFF after a GPU reset" : "unavailable") : sFixedNow ? "on" : "off (lean 3 turns it on)", sFixedDraws, sFixedSBASkipped);
             if (o < sizeof(t)) o += snprintf(t + o, sizeof(t) - o, " | v0.70.23 lean 4 %s: %llu draws without the 2 stalls (%llu kept the depth one: buffers changed)",
                                              !sLean4OK ? "unavailable or OFF after a GPU reset" : mtlLean >= 4 ? "on" : "off", sLean4Stalls, sLean4DepthKept);
+            if (o < sizeof(t)) o += snprintf(t + o, sizeof(t) - o, " | v0.70.27 fill read %s: %llu draws", sFillReadNow ? "on" : "off", sFillReadDraws);
+            if (o < sizeof(t)) o += snprintf(t + o, sizeof(t) - o, " | v0.70.25 lean 5 %s: %llu non-pipelined packets left out",
+                                             !sNpOK ? "unavailable or OFF after a GPU reset" : mtlLean >= 5 ? "on" : "off", sNpSkipped);
             if (o < sizeof(t)) snprintf(t + o, sizeof(t) - o, " | v0.68.37 job end seen by spinning: %llu, slept: %llu", sSpinHits, sSpinMiss);
             setProperty("IrisXe-DrawPhases", t);
             mtlQueuePublish();                                  // v0.70.20
