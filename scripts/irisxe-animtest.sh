@@ -1,9 +1,9 @@
 #!/bin/bash
-# IrisXe animation test (v0.70.26). Measures how smooth window animations are and tests the next speed fix, in one run.
+# IrisXe animation test (v0.70.27). Measures how smooth window animations are and tests the next speed fix, in one run.
 # It opens a Finder window and minimizes / restores it 6 times by itself (the Dock "genie" animation), three times:
 #   round 1: the current default (debug.irisxe_lean=4: no GPU stops between draws)
-#   round 2: fixed base addresses only (debug.irisxe_lean=3)
-#   round 3: lean 4 + WindowServer's draws merged into bigger jobs (debug.irisxe_wsmerge=1)
+#   round 2: "fill read": opaque draws read the old pixels first, the GPU then writes whole cache lines (debug.irisxe_fillread=1)
+#   round 3: fill read + WindowServer's draws merged into bigger jobs (debug.irisxe_wsmerge=1)
 # Everything is put back afterwards.
 # For each round: frames per second, the GPU clock, a timeline of every step of the first 3 cycles (each GPU job,
 # copy, hand-over to the screen, screen refresh), and in round 1 where WindowServer spends its CPU time.
@@ -19,6 +19,7 @@ BATCH0=$(sysctl -n debug.irisxe_batch 2>/dev/null)
 MERGE0=$(sysctl -n debug.irisxe_wsmerge 2>/dev/null)
 QUEUE0=$(sysctl -n debug.irisxe_queue 2>/dev/null)
 LEAN0=$(sysctl -n debug.irisxe_lean 2>/dev/null)
+FILL0=$(sysctl -n debug.irisxe_fillread 2>/dev/null)
 # the batch size and background completion switch on 90 s after boot: measure after that
 UP=$(( $(date +%s) - $(sysctl -n kern.boottime | sed -E 's/^[{] sec = ([0-9]+),.*/\1/') ))
 if [ "$UP" -lt 300 ]; then
@@ -84,13 +85,13 @@ TP=$!
 round 1 "current default (lean 4, batch $BATCH0, merge 0)"
 wait $SP $TP 2>/dev/null
 
-echo "== round 2 of 3: fixed base addresses only (don't touch anything)..."
-sysctl debug.irisxe_lean=3 > /dev/null 2>&1
-round 2 "lean 3, merge 0"
-echo "== round 3 of 3: lean 4 + merged draws (don't touch anything)..."
-sysctl debug.irisxe_lean=4 > /dev/null 2>&1
+echo "== round 2 of 3: fill read (don't touch anything)..."
+sysctl debug.irisxe_fillread=1 > /dev/null 2>&1
+round 2 "lean 4, fill read 1, merge 0"
+echo "== round 3 of 3: fill read + merged draws (don't touch anything)..."
 sysctl debug.irisxe_wsmerge=1 > /dev/null 2>&1
-round 3 "lean 4, merge 1"
+round 3 "lean 4, fill read 1, merge 1"
+sysctl debug.irisxe_fillread="${FILL0:-0}" > /dev/null 2>&1
 sysctl debug.irisxe_lean="${LEAN0:-4}" > /dev/null 2>&1
 sysctl debug.irisxe_queue="${QUEUE0:-0}" > /dev/null 2>&1
 sysctl debug.irisxe_wsmerge="${MERGE0:-0}" > /dev/null 2>&1

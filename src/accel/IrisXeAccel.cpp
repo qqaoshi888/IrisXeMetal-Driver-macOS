@@ -293,7 +293,8 @@ SYSCTL_PROC(_debug, OID_AUTO, irisxe_async, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
 // Boot-args -irisxeflush / irisxebatch=N start with them.
 int gIrisXeFlush = -1, gIrisXeBatch = -1;
 int gIrisXeLean = 4;                          // v0.70.24: default 4 (6 Dec: no problems, GPU time per draw 34 -> 13 us)
-int gIrisXeQueue = 0;                         // v0.70.20: debug.irisxe_queue 0/1 (test; off by default)
+int gIrisXeQueue = 0;
+int gIrisXeFillRead = 0;                     // v0.70.27: debug.irisxe_fillread 0/1 (test; off by default)                         // v0.70.20: debug.irisxe_queue 0/1 (test; off by default)
 int gIrisXePSTest = 0;
 UInt32 IrisXeDrawFlags() {
     // v0.68.42: smart flushing on by default from 90 s after boot; v0.68.44: off again - the A/B test on one Maps view
@@ -325,6 +326,7 @@ UInt32 IrisXeDrawFlags() {
     batchNow = gIrisXeBatch < 0 ? 0 : (UInt32)gIrisXeBatch;
     UInt32 f = (gIrisXeFlush > 0 ? 2u : 0u) | (batchNow << 8) | ((UInt32)(gIrisXeLean & 7) << 16);   // v0.70.17: lean (v0.70.23: 3 bits)
     if (gIrisXeQueue == 1) f |= 1u << 19;                    // v0.70.20: debug.irisxe_queue (v0.70.23: bit 19)
+    if (gIrisXeFillRead == 1) f |= 1u << 20;                 // v0.70.27: debug.irisxe_fillread
     if (gIrisXePSTest > 0) {                                  // v0.63.2: only for the test program's own draws
         char nm[32] = {};
         proc_selfname(nm, sizeof(nm));
@@ -392,6 +394,18 @@ static int sysctlTiming SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, irisxe_timing, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlTiming, "I",
             "1: reset the frame timing (IrisXe-FrameTiming)");
+// v0.70.27: sudo sysctl debug.irisxe_fillread=0/1 - draws without blending into 8-bit colour targets blend
+// src * 1 + dst * 0 instead (same pixels): the GPU then writes whole cache lines (fill-rate test: 3.5 -> 5.8 Gpixels/s)
+static int sysctlFillRead SYSCTL_HANDLER_ARGS {
+    int v = gIrisXeFillRead;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v < 0 || v > 1) return EINVAL;
+    gIrisXeFillRead = v;
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, irisxe_fillread, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlFillRead, "I",
+            "1: opaque draws read the old pixels (faster writes), 0: plain writes");
 // v0.70.20: sudo sysctl debug.irisxe_queue=0/1 - a draw job that comes while the GPU is busy is started by the job
 // end itself (IrisXeCore), the next job is prepared meanwhile in a second set of state slots
 static int sysctlQueue SYSCTL_HANDLER_ARGS {
@@ -496,6 +510,7 @@ void IrisXeRegisterSysctl() {
     sysctl_register_oid(&sysctl__debug_irisxe_lean);        // v0.70.17
     sysctl_register_oid(&sysctl__debug_irisxe_wsmerge);     // v0.70.19
     sysctl_register_oid(&sysctl__debug_irisxe_queue);       // v0.70.20
+    sysctl_register_oid(&sysctl__debug_irisxe_fillread);    // v0.70.27
     sysctl_register_oid(&sysctl__debug_irisxe_async);       // v0.63.0
     sysctl_register_oid(&sysctl__debug_irisxe_flush);       // v0.63.1
     sysctl_register_oid(&sysctl__debug_irisxe_batch);

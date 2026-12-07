@@ -246,6 +246,8 @@ static UInt32 sFFThreadMode;                         // GEN7_FF_THREAD_MODE (0x2
 static bool sLastJobIsDraw;
 static UInt32 sQBuf[R_RING_BYTES / 4 / 2];       // v0.70.20: the kept (queued) draw job (rcsQPend)
 static bool sQueueNow;                            // v0.70.20: the draw call being run uses the queue (tpg bit 18)
+static bool sFillReadNow;                         // v0.70.27: debug.irisxe_fillread (tpg bit 20), see the blend state
+static UInt64 sFillReadDraws;
 #define GGTT_BASE           0x800000
 #define GFX_FLSH_CNTL       0x101008
 #define FB_GPU_VA           0x30000000ULL        // v0.49.2: was 0x10000000, now above the Metal range
@@ -2322,12 +2324,44 @@ int IrisXeProbe::mtlBuildDraw(const XeDrawDesc *d, volatile UInt32 *base, UInt32
             dy[(DYN_BLEND) / 4 + BLS_LENGTH + 2 * k] = e[0];
             dy[(DYN_BLEND) / 4 + BLS_LENGTH + 2 * k + 1] = e[1];
         }
+        // v0.70.27: "fill read" (debug.irisxe_fillread). The fill-rate test (irisxe-pstest, 7 Dec) wrote plain BGRA8 pixels
+        // at 3.5 Gpixels/s but 5.8 with blending one / blend colour (0,0,0,0): when the GPU reads the old pixels first,
+        // its render cache holds whole 64-byte lines and writes them back whole; plain SIMD8 writes are half lines.
+        // So a draw without blending into 8-bit UNORM targets blends src * 1 + dst * 0 instead: the same pixels
+        // ("picture ok" in the test), only faster. Only when no target of the draw blends (the blend colour is shared).
+        bool anyBlend = false;
+        for (UInt32 k = 0; k < d->nrt && k < XE_DRAW_MAX_RT; k++) if (d->blend[k].enable) anyBlend = true;
+        bool fillRead = sFillReadNow && !anyBlend && d->nrt > 0;
+        for (UInt32 k = 0; k < d->nrt && k < XE_DRAW_MAX_RT && fillRead; k++) {
+            UInt32 f = d->rt[k].format;
+            if (f != 0x0C0 && f != 0x0C1 && f != 0x0C7 && f != 0x0C8 && f != 0x0E9 && f != 0x0EA && f != 0x0EB) fillRead = false;
+        }
+        if (fillRead) {
+            for (UInt32 k = 0; k < d->nrt && k < XE_DRAW_MAX_RT; k++) {
+                volatile UInt32 *e = &dy[(DYN_BLEND) / 4 + BLS_LENGTH + 2 * k];
+                UInt32 ee[2] = { e[0], e[1] };
+                dpatch(ee, 0, BLE_ENABLE, 1);
+                dpatch(ee, 0, BLE_SRC, GEN_BLENDFACTOR_ONE); dpatch(ee, 0, BLE_DST, 7u);   // CONST_COLOR
+                dpatch(ee, 0, BLE_FUNC, 0);                                                  // ADD
+                dpatch(ee, 0, BLE_SRCA, GEN_BLENDFACTOR_ONE); dpatch(ee, 0, BLE_DSTA, 8u);  // CONST_ALPHA
+                dpatch(ee, 0, BLE_FUNCA, 0);
+                e[0] = ee[0]; e[1] = ee[1];
+            }
+            psbOn = true; psb[0] = GEN_BLENDFACTOR_ONE; psb[1] = 7u; psb[2] = GEN_BLENDFACTOR_ONE; psb[3] = 8u;
+            sFillReadDraws++;
+        }
         if (indep) { UInt32 h[1] = { hdr }; dpatch(h, 0, BLS_INDEP, 1); hdr = h[0]; }
         dy[DYN_BLEND / 4] = hdr;
         { UInt32 p_[2] = { CCS_BLEND_R }; dy[DYN_CC / 4 + p_[0]] = d->blendColor[0]; }
         { UInt32 p_[2] = { CCS_BLEND_G }; dy[DYN_CC / 4 + p_[0]] = d->blendColor[1]; }
         { UInt32 p_[2] = { CCS_BLEND_B }; dy[DYN_CC / 4 + p_[0]] = d->blendColor[2]; }
         { UInt32 p_[2] = { CCS_BLEND_A }; dy[DYN_CC / 4 + p_[0]] = d->blendColor[3]; }
+        if (fillRead) {                                         // v0.70.27: the blend colour (0,0,0,0)
+            { UInt32 p_[2] = { CCS_BLEND_R }; dy[DYN_CC / 4 + p_[0]] = 0; }
+            { UInt32 p_[2] = { CCS_BLEND_G }; dy[DYN_CC / 4 + p_[0]] = 0; }
+            { UInt32 p_[2] = { CCS_BLEND_B }; dy[DYN_CC / 4 + p_[0]] = 0; }
+            { UInt32 p_[2] = { CCS_BLEND_A }; dy[DYN_CC / 4 + p_[0]] = 0; }
+        }
         UInt32 x0 = d->scissor[0], y0 = d->scissor[1], x1 = d->scissor[2], y1 = d->scissor[3];
         if (x1 > d->width) x1 = d->width;
         if (y1 > d->height) y1 = d->height;
@@ -2747,6 +2781,7 @@ int IrisXeProbe::mtlRunDraw3D(const XeSpaceArgs *a, UInt32 *seqOut) {
     // v0.70.20: debug.irisxe_queue (tpg bit 18): every job of the call in one of two slot sets, in turn; a job is
     // built while the one before still runs, and waits only for the job that used its set last
     sQueueNow = mtlQueueOK && (a->tpg & (1u << 19));   // v0.70.23: bit 19 (lean uses 16-18)
+    sFillReadNow = (a->tpg & (1u << 20)) != 0;          // v0.70.27
     UInt32 i = 0;
     while (i < cnt) {
         UInt32 grp = 0;
@@ -3037,6 +3072,7 @@ int IrisXeProbe::mtlJobFinished(UInt32 seq, uint64_t tIn, uint64_t t0_, uint64_t
                                              !sFixedOK ? (sFixedOffAfterHang ? "OFF after a GPU reset" : "unavailable") : sFixedNow ? "on" : "off (lean 3 turns it on)", sFixedDraws, sFixedSBASkipped);
             if (o < sizeof(t)) o += snprintf(t + o, sizeof(t) - o, " | v0.70.23 lean 4 %s: %llu draws without the 2 stalls (%llu kept the depth one: buffers changed)",
                                              !sLean4OK ? "unavailable or OFF after a GPU reset" : mtlLean >= 4 ? "on" : "off", sLean4Stalls, sLean4DepthKept);
+            if (o < sizeof(t)) o += snprintf(t + o, sizeof(t) - o, " | v0.70.27 fill read %s: %llu draws", sFillReadNow ? "on" : "off", sFillReadDraws);
             if (o < sizeof(t)) o += snprintf(t + o, sizeof(t) - o, " | v0.70.25 lean 5 %s: %llu non-pipelined packets left out",
                                              !sNpOK ? "unavailable or OFF after a GPU reset" : mtlLean >= 5 ? "on" : "off", sNpSkipped);
             if (o < sizeof(t)) snprintf(t + o, sizeof(t) - o, " | v0.68.37 job end seen by spinning: %llu, slept: %llu", sSpinHits, sSpinMiss);
