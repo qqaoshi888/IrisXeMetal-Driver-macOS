@@ -147,7 +147,7 @@ static void recordToken(const UInt8 *info, UInt32 ctype) {
 
 // v0.68.17 (defined below)
 struct XeSurf;
-#define XE_SURF_N     31          // v0.69.0: slot 31 (0x1F800000) = the video batch buffer
+#define XE_SURF_N     128         // v0.70.30: table entries (was 31 fixed 8 MB slots; slot 31 = the video batch buffer)
 static void surfForget(IOAccelResource2 *r);
 // ---------------------------------------------------------------- v0.68.15: texture ids -> resources
 // RO private +8 holds each resource's texture id (1..4095; the VA driver may pick its own for its surfaces, so the
@@ -208,7 +208,14 @@ static IOAccelResource2 *idLookup(UInt32 id, void *task, UInt64 *va, UInt64 *len
 extern "C" uint64_t _ZNK9IOSurface14getPlaneOffsetEj(const IOSurface *, unsigned int);
 int irisxeTaskSpace(IrisXeAccelerator *ax, IOAccelTask *task);
 #define XE_SURF_BASE  0x10000000ULL
-#define XE_SURF_SLOT  0x00800000ULL
+#define XE_SURF_SLOT  0x00800000ULL       // the old slot size: the batch buffer stays at XE_SURF_BASE + 31 slots
+// v0.70.30: picture buffers get as much GPU space as they need, in 1 MB units, anywhere in 256 MB .. 504 MB (below the
+// batch buffer). The QuickTime test (7 Dec) failed to place the first pictures of each new video: 31 fixed 8 MB slots
+// were all taken by the surfaces of the players before (freed only when their resources go), so 1 in 6 decoding jobs
+// was skipped ("resource not found" for the new picture buffers) and the video shook. Also: 4K pictures (12.5 MB) fit.
+#define XE_SURF_UNIT  0x00100000ULL
+#define XE_SURF_UNITS 248
+#define XE_SURF_MAX   0x02000000ULL       // one surface: up to 32 MB
 // v0.69.5: Apple's VA driver asks the decoder for Y-major TILED pictures (MFX_SURFACE_STATE tiled + tile walk; on
 // a real Intel Mac Apple's driver keeps a tiled GPU copy of the IOSurface - kIntelTileMode / kIntelVidMemRowBytes,
 // IGAccelResource::calculateIOSurfaceDeviceCacheVRAMBytes, round 50 - and converts it for the CPU side). v0.69.4 let
@@ -228,6 +235,7 @@ struct XeSurf {
 };
 static XeSurf sSurf[XE_SURF_N];
 static UInt32 sSurfStat[4];               // mapped, reused, failed, unmapped
+static UInt32 sSurfNoRoom;                // v0.70.30: no free entry / GPU space
 static UInt32 sShadowed, sDetiled, sDetileUs;
 static void surfUnmap(XeSurf &e) {
     if (!e.surf) return;
@@ -272,7 +280,7 @@ static bool surfShadow(XeSurf &e, IOSurface *sf) {
     e.rows[0] = (e.h[0] + 31) & ~31u; e.rows[1] = (e.h[1] + 31) & ~31u;
     e.off[0] = 0; e.off[1] = e.P * e.rows[0];
     UInt64 size = (UInt64)e.P * (e.rows[0] + e.rows[1]);
-    if (size > XE_SURF_SLOT) return false;
+    if (size > XE_SURF_MAX) return false;
     IOMemoryMap *m = e.md->map();
     if (!m) return false;
     IOBufferMemoryDescriptor *sh = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut, size, 4096);
@@ -338,9 +346,10 @@ static void surfDetileJob(const UInt32 *b, UInt32 n) {
         int done = -1;
         for (int k = 0; k < 2; k++) {
             UInt64 a = out[k] & ~0xFFFULL;
-            if (a < XE_SURF_BASE || a >= XE_SURF_BASE + (UInt64)XE_SURF_N * XE_SURF_SLOT) continue;
-            int slot = (int)((a - XE_SURF_BASE) / XE_SURF_SLOT);
-            if (slot == done || !sSurf[slot].surf) continue;
+            int slot = -1;                                         // v0.70.30: the entry whose range holds it
+            for (int j = 0; j < XE_SURF_N; j++)
+                if (sSurf[j].surf && a >= sSurf[j].va && a < sSurf[j].va + (UInt64)sSurf[j].pages * 4096) { slot = j; break; }
+            if (slot < 0 || slot == done) continue;
             surfDetile(sSurf[slot]);
             done = slot;
         }
@@ -384,18 +393,37 @@ static UInt64 surfVA(IOAccelResource2 *r, void *task, UInt32 *pitch) {
         if (sSurf[i].surf == sf && sSurf[i].task == task) { sSurfStat[1]++; return answer(sSurf[i]); }
         if (!sSurf[i].surf && freeSlot < 0) freeSlot = i;
     }
-    if (freeSlot < 0) { sSurfStat[2]++; return 0; }
+    if (freeSlot < 0) { sSurfStat[2]++; sSurfNoRoom++; return 0; }
     int space = irisxeTaskSpace(sVideoAccel, (IOAccelTask *)task);
     IOMemoryDescriptor *md = sf->getMemoryDescriptor();
     UInt64 len = md ? md->getLength() : 0;
-    if (space < 0 || !md || !len || len > XE_SURF_SLOT || md->prepare() != kIOReturnSuccess) { sSurfStat[2]++; return 0; }
+    if (space < 0 || !md || !len || len > XE_SURF_MAX || md->prepare() != kIOReturnSuccess) { sSurfStat[2]++; return 0; }
     md->retain();
     XeSurf &e = sSurf[freeSlot];
     e = XeSurf{};
     e.owner = r; e.surf = sf; e.task = task; e.space = space; e.md = md;
-    e.va = XE_SURF_BASE + (UInt64)freeSlot * XE_SURF_SLOT;
     bool tiled = surfShadow(e, sf);
     if (!tiled) e.pages = (UInt32)((len + 4095) / 4096);
+    // v0.70.30: a free run of 1 MB units for e.pages, in this process's part of the range (entries of other
+    // processes use other page tables, but one shared map keeps it simple: 248 MB is plenty)
+    {
+        UInt32 need = (UInt32)(((UInt64)e.pages * 4096 + XE_SURF_UNIT - 1) / XE_SURF_UNIT);
+        static bool used[XE_SURF_UNITS];
+        for (UInt32 u = 0; u < XE_SURF_UNITS; u++) used[u] = false;
+        for (int j = 0; j < XE_SURF_N; j++) {
+            if (j == freeSlot || !sSurf[j].surf || !sSurf[j].pages) continue;
+            UInt64 a = (sSurf[j].va - XE_SURF_BASE) / XE_SURF_UNIT;
+            UInt64 b = (sSurf[j].va - XE_SURF_BASE + (UInt64)sSurf[j].pages * 4096 + XE_SURF_UNIT - 1) / XE_SURF_UNIT;
+            for (UInt64 u = a; u < b && u < XE_SURF_UNITS; u++) used[u] = true;
+        }
+        UInt32 at = XE_SURF_UNITS, run = 0;
+        for (UInt32 u = 0; u < XE_SURF_UNITS && need; u++) {
+            run = used[u] ? 0 : run + 1;
+            if (run == need) { at = u + 1 - need; break; }
+        }
+        if (!need || at == XE_SURF_UNITS) { e.va = 0; e.pages = 0; surfUnmap(e); sSurfStat[2]++; sSurfNoRoom++; return 0; }
+        e.va = XE_SURF_BASE + (UInt64)at * XE_SURF_UNIT;
+    }
     if (!mapPages(space, e.va, tiled ? (IOMemoryDescriptor *)e.sh : md, e.pages)) { surfUnmap(e); sSurfStat[2]++; return 0; }
     if (tiled) sShadowed++;
     sSurfStat[0]++;
@@ -540,6 +568,9 @@ static void xeCountsText(char *b, UInt32 len) {
 // Anything we cannot resolve (an unknown codec token, an unresolved patch address): the job is not run and the
 // stream fails (ok flag 0) - the app then decodes in software. 3 GPU timeouts in one boot: decoding switches off.
 static bool sDecodeOff;                  // after 3 timeouts
+// v0.70.29: unresolved patch entries by reason (applyCodecHAL)
+static UInt32 sUnNoId, sUnNoPitch, sUnPlane2, sUnExtra, sUnRange, sUnType, sUnSamples;
+static char sUnText[900];
 static UInt32 sVRowFixed;                // v0.69.8
 static UInt32 sVHangs, sVRun, sVFail, sVNoRun, sVBadPatch, sVUnknownTok, sVFences, sVOtherCtx, sVAttrFix;
 static UInt64 sVGpuUs;
@@ -559,6 +590,12 @@ static void videoPublish() {
              sStage, sDecodeOff ? " (OFF after 3 GPU timeouts)" : "", sVRun, sVRun ? sVGpuUs / sVRun : 0ULL, sVFail, sVHangs,
              sVNoRun, sVBadPatch, sVUnknownTok, sVFences, sVOtherCtx, sVAttrFix, sShadowed, sDetiled, sDetileUs, sDetiled ? sDetileTotUs / sDetiled : 0ULL, sDetileMaxUs, sVRowFixed, sVMapOk, sVMapFail, sVSelf);
     sVideoAccel->setProperty("IrisXe-VideoDecode", t);
+    char u[1100];                                                // v0.70.29
+    snprintf(u, sizeof(u), "unresolved patch entries: resource not found %u, no pitch %u, second plane %u, extra row/plane "
+             "offsets %u, outside the commands %u, unknown type %u | picture buffers: mapped %u, reused %u, failed %u (no room %u), "
+             "freed %u | first ones:%s", sUnNoId, sUnNoPitch, sUnPlane2, sUnExtra,
+             sUnRange, sUnType, sSurfStat[0], sSurfStat[1], sSurfStat[2], sSurfNoRoom, sSurfStat[3], sUnText[0] ? sUnText : " none");
+    sVideoAccel->setProperty("IrisXe-VideoUnresolved", u);
 }
 int IrisXeVideoStage() { return sStage; }
 int IrisXeVideoSetStage(int v) {
@@ -629,6 +666,17 @@ static void rowFixJob(UInt32 *b, UInt32 n) {
     }
 }
 
+// v0.70.29: why patch entries stay unresolved (QuickTime test 7 Dec: ~1 in 6 jobs not run, the first seconds of a
+// video shake): counts per reason and the first 12 unresolved entries (raw), in IrisXe-VideoUnresolved
+static void unNote(const UInt32 *e, int why, UInt32 cmdDw) {
+    static const char *kWhy[6] = { "id", "pitch", "plane2", "extra", "range", "type" };
+    if (sUnSamples >= 12) return;
+    size_t o = strlen(sUnText);
+    if (o + 80 < sizeof(sUnText))
+        snprintf(sUnText + o, sizeof(sUnText) - o, " [%s t%u id%u/%u idx%u/%u +%x x%x/%x]", kWhy[why], (e[0] >> 1) & 7,
+                 e[1] & 0xFFFF, e[1] >> 16, (e[0] >> 5) & 0xFFFFF, cmdDw, e[2], e[3], e[4]);
+    sUnSamples++;
+}
 // the CodecHAL patch list, applied to the command buffer itself. Returns the number of entries it could not apply.
 // Memory-attribute dwords right after a patched address (small values, no address bits) lose the Gen12 compression
 // bits 9 / 10 (Apple's Gen11 values never mean compression on Gen12 surfaces we map).
@@ -658,8 +706,15 @@ static UInt32 applyCodecHAL(const UInt32 *tok, UInt32 sizeDw, void *task, void *
             default: good = false; break;
         }
         if (dw0 & 0x40000000) v >>= sh; else v <<= sh;
-        if ((dw0 & 0x80000000) && (e[3] | e[4])) good = false;
-        if (!good || idx + (type == 0 ? 1 : 0) >= cmdDw) { bad++; continue; }
+        bool extra = (dw0 & 0x80000000) && (e[3] | e[4]);
+        if (extra) good = false;
+        if (!good || idx + (type == 0 ? 1 : 0) >= cmdDw) {          // v0.70.29: the reason
+            int why = type > 2 ? 5 : extra ? 3 : !va1 ? 0 : (type == 1 && !p1) ? 1 : (type == 2 && (!va2 || !p1)) ? 2 : 4;
+            switch (why) { case 0: sUnNoId++; break; case 1: sUnNoPitch++; break; case 2: sUnPlane2++; break;
+                           case 3: sUnExtra++; break; case 4: sUnRange++; break; default: sUnType++; }
+            unNote(e, why, cmdDw);
+            bad++; continue;
+        }
         UInt64 full = v + e[2];
         if (type == 0) {
             cmd[idx] = (UInt32)full;

@@ -16,6 +16,73 @@ if [ "$1" = prepare ]; then
     echo "Hardware video decoding is on at every boot - no 'prepare' needed. Just run: sudo bash irisxe-videodecode.sh"
     exit 0
 fi
+# v0.70.31: sudo bash irisxe-videodecode.sh safari movie.mp4  (v0.70.31c: + sandbox rules, log since start)
+#   Does Safari decode on the GPU? Checks the app list (NVRAM irisxe-apps -> IrisXe-Apps, must name
+#   com.apple.WebKit.GPU and be active since the last restart), opens the movie in Safari for 12 s, counts our
+#   hardware jobs, and records what our Metal driver and Safari's sandbox say in Safari's video process.
+#   No restart needed if the list is already active. Safari opens the movie and the tab is closed afterwards.
+if [ "$1" = safari ]; then
+    U=$(stat -f %Su /dev/console)
+    MOVIE="$2"
+    if [ -z "$MOVIE" ] || [ ! -f "$MOVIE" ]; then echo "Name a movie file: sudo bash irisxe-videodecode.sh safari (then drag the .mp4 into Terminal)"; exit 1; fi
+    OUT="irisxe-videosafari-$(date +%H%M%S)"
+    mkdir -p "$OUT"; chown "$U" "$OUT"
+    vjobs() { ioreg -l -w0 | grep -o '"IrisXe-VideoDecode" = "[^"]*"' | head -1 | sed -E 's/.*jobs run ([0-9]+).*/\1/'; }
+    {
+        sw_vers; kextstat 2>/dev/null | grep -i irisxe | awk '{print $6, $7}'
+        echo "NVRAM irisxe-apps: $(nvram irisxe-apps 2>/dev/null | cut -f2)"
+        echo "active list: $(ioreg -l -w0 | grep -o '"IrisXe-Apps" = "[^"]*"' | head -1)"
+    } > "$OUT/info.txt"
+    cat "$OUT/info.txt"
+    case "$(ioreg -l -w0 | grep -o '"IrisXe-Apps" = "[^"]*"' | head -1)" in
+        *com.apple.WebKit.GPU*) ;;
+        *) if nvram irisxe-apps 2>/dev/null | grep -q com.apple.WebKit.GPU; then
+               echo; echo "Safari is in NVRAM but not active yet: restart the Mac, then run this again."; exit 1
+           fi
+           echo; echo "Adding Safari's video process to the list. Restart the Mac, then run this again."
+           nvram irisxe-apps="$(nvram irisxe-apps 2>/dev/null | cut -f2) com.apple.WebKit.GPU"
+           exit 1 ;;
+    esac
+    echo "Playing the movie in Safari for 12 seconds - don't touch anything..."
+    # Safari's video process may not send messages to a live 'log stream' (its sandbox blocks diagnosticd), so the
+    # saved log is read afterwards with 'log show', and the libraries loaded in that process are listed with lsof.
+    T0=$(date "+%Y-%m-%d %H:%M:%S")
+    J0=$(vjobs)
+    sudo -u "$U" open -a Safari "$MOVIE"
+    sleep 6
+    GP=$(pgrep -f 'WebKit.GPU.xpc' | tr '\n' ' ')
+    {
+        echo "Safari video process pids: ${GP:-none}"
+        for P in $GP; do lsof -p "$P" 2>/dev/null | awk '{print $NF}'; done | grep -iE 'GPUBundles|MTLDriver|GVA|VideoToolbox|VTDecoder|IrisXe|AppleIntel|AppleVA' | sort | uniq -c
+    } > "$OUT/gpu-process.txt"
+    # v0.70.31c: Safari's own sandbox rules for its video process, and everything that process said about Metal / GPU
+    # devices since it started (our driver never loaded there: why?)
+    find /System/Volumes/Preboot/Cryptexes/App/System/Library/StagedFrameworks/Safari /System/Library/Frameworks/WebKit.framework \
+        /System/Library/PrivateFrameworks/WebKit.framework -name '*GPU*.sb' 2>/dev/null | while read -r F; do cp "$F" "$OUT/"; done
+    for P in $GP; do
+        PS=$(date -j -f "%a %b %d %T %Y" "$(ps -o lstart= -p "$P" | sed 's/  */ /g')" "+%Y-%m-%d %H:%M:%S" 2>/dev/null)
+        echo "pid $P started $PS" >> "$OUT/gpu-process.txt"
+        [ -n "$PS" ] && log show --debug --info --style compact --start "$PS" --predicate "processID == $P OR (eventMessage CONTAINS \"($P)\" AND eventMessage CONTAINS \"deny\")" 2>/dev/null \
+            | grep -iE 'metal|MTL|GPUBundle|IOAccel|IrisXe|device|deny|sandbox|videotoolbox|decoder|IOGVA|AppleGVA' | grep -v diagnosticd | head -400 > "$OUT/gpu-process-$P-start.txt"
+    done
+    sleep 6
+    J1=$(vjobs)
+    top -l 2 -s 2 -n 10 -o cpu -stats pid,command,cpu > "$OUT/cpu.txt" 2>&1
+    sudo -u "$U" osascript -e 'tell application "Safari" to close current tab of front window' > /dev/null 2>&1
+    sleep 1
+    log show --debug --info --style compact --start "$T0" --predicate 'process == "com.apple.WebKit.GPU" OR process == "VTDecoderXPCService" OR eventMessage CONTAINS "IrisXeMTL" OR subsystem BEGINSWITH "com.apple.videotoolbox" OR subsystem BEGINSWITH "com.apple.coremedia"' 2>&1 | grep -vE "IrisXeMTL: (draw|new|texture)" > "$OUT/safari-log.txt"
+    if [ -n "$J0" ] && [ -n "$J1" ] && [ "$J1" -gt "$J0" ]; then R="HARDWARE (GPU)"; else R="software (processor)"; fi
+    {
+        echo "Safari: hardware jobs $J0 -> $J1: $R"
+        echo "our Metal driver decisions:"; grep -E "IrisXeMTL: (not )?enabled" "$OUT/safari-log.txt" | sed -E 's/^.*IrisXeMTL: //' | sort | uniq -c
+        echo "libraries in Safari's video process:"; cat "$OUT/gpu-process.txt"
+        echo "messages from Safari's video process: $(grep -c 'com.apple.WebKit.GPU\[' "$OUT/safari-log.txt")"
+        echo "sandbox denials (not the log ones):"; log show --start "$T0" --predicate 'eventMessage CONTAINS "WebKit.GPU" AND eventMessage CONTAINS "deny"' 2>/dev/null | grep -v diagnosticd | sed -E 's/^.*(deny\([0-9]\) .*)$/\1/' | sort | uniq -c | sort -rn | head -15
+    } | tee "$OUT/result.txt"
+    chown -R "$U" "$OUT"; zip -qr "$OUT.zip" "$OUT" && chown "$U" "$OUT.zip"
+    echo; echo "== done: send $OUT.zip (in $(pwd))"
+    exit 0
+fi
 # v0.70.28: sudo bash irisxe-videodecode.sh qt movie.mp4
 #   Why does QuickTime Player decode in software? Plays the movie 5 s each way with our tool (video outputs in three
 #   formats, AVPlayerLayer in a window, under a Metal layer) counting our hardware jobs, then QuickTime Player itself
@@ -29,9 +96,13 @@ if [ "$1" = qt ]; then
     mkdir -p "$OUT"; chown "$U" "$OUT"
     chmod +x ./irisxe-vtdecode; xattr -c ./irisxe-vtdecode 2>/dev/null
     vjobs() { ioreg -l -w0 | grep -o '"IrisXe-VideoDecode" = "[^"]*"' | head -1 | sed -E 's/.*jobs run ([0-9]+).*/\1/'; }
+    vnorun() { ioreg -l -w0 | grep -o '"IrisXe-VideoDecode" = "[^"]*"' | head -1 | sed -E 's/.*not run: ([0-9]+).*/\1/'; }   # v0.70.29
     { sw_vers; kextstat 2>/dev/null | grep -i irisxe | awk '{print $6, $7}'; ioreg -l -w0 | grep -oE '"IrisXe-(Video|VideoDecode)" = "[^"]*"'; } > "$OUT/info.txt"
     echo "1/2 our tool, 5 playback ways (about 30 seconds)..."
+    N0=$(vnorun)
     sudo -u "$U" ./irisxe-vtdecode --paths "$MOVIE" 2>&1 | tee "$OUT/paths.txt"
+    N1=$(vnorun)
+    echo "    jobs not run during our tool: $N0 -> $N1" | tee -a "$OUT/paths.txt"
     echo "2/2 QuickTime Player itself (about 15 seconds, it opens and closes by itself)..."
     log stream --level debug --style compact --predicate 'subsystem BEGINSWITH "com.apple.coremedia" OR subsystem BEGINSWITH "com.apple.videotoolbox" OR subsystem BEGINSWITH "com.apple.gva" OR process == "VTDecoderXPCService" OR senderImagePath CONTAINS "AppleGVA" OR senderImagePath CONTAINS "IrisXe"' > "$OUT/qt-log.txt" 2>&1 &
     LP=$!
@@ -47,8 +118,8 @@ if [ "$1" = qt ]; then
     sleep 1
     kill $LP 2>/dev/null
     if [ -n "$J0" ] && [ -n "$J1" ] && [ "$J1" -gt "$J0" ]; then R="HARDWARE"; else R="software"; fi
-    echo "    QuickTime Player: hardware jobs $J0 -> $J1: $R" | tee -a "$OUT/paths.txt"
-    ioreg -l -w0 | grep -oE '"IrisXe-(VideoDecode|VideoEngine)" = "[^"]*"' >> "$OUT/info.txt"
+    echo "    QuickTime Player: hardware jobs $J0 -> $J1: $R, jobs not run $N1 -> $(vnorun)" | tee -a "$OUT/paths.txt"
+    ioreg -l -w0 | grep -oE '"IrisXe-(VideoDecode|VideoEngine|VideoUnresolved)" = "[^"]*"' >> "$OUT/info.txt"
     chown -R "$U" "$OUT"; zip -qr "$OUT.zip" "$OUT" && chown "$U" "$OUT.zip"
     echo; echo "== done: send $OUT.zip (in $(pwd))"
     exit 0
