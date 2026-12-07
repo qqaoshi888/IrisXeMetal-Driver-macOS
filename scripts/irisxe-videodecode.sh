@@ -29,9 +29,13 @@ if [ "$1" = qt ]; then
     mkdir -p "$OUT"; chown "$U" "$OUT"
     chmod +x ./irisxe-vtdecode; xattr -c ./irisxe-vtdecode 2>/dev/null
     vjobs() { ioreg -l -w0 | grep -o '"IrisXe-VideoDecode" = "[^"]*"' | head -1 | sed -E 's/.*jobs run ([0-9]+).*/\1/'; }
+    vnorun() { ioreg -l -w0 | grep -o '"IrisXe-VideoDecode" = "[^"]*"' | head -1 | sed -E 's/.*not run: ([0-9]+).*/\1/'; }   # v0.70.29
     { sw_vers; kextstat 2>/dev/null | grep -i irisxe | awk '{print $6, $7}'; ioreg -l -w0 | grep -oE '"IrisXe-(Video|VideoDecode)" = "[^"]*"'; } > "$OUT/info.txt"
     echo "1/2 our tool, 5 playback ways (about 30 seconds)..."
+    N0=$(vnorun)
     sudo -u "$U" ./irisxe-vtdecode --paths "$MOVIE" 2>&1 | tee "$OUT/paths.txt"
+    N1=$(vnorun)
+    echo "    jobs not run during our tool: $N0 -> $N1" | tee -a "$OUT/paths.txt"
     echo "2/2 QuickTime Player itself (about 15 seconds, it opens and closes by itself)..."
     log stream --level debug --style compact --predicate 'subsystem BEGINSWITH "com.apple.coremedia" OR subsystem BEGINSWITH "com.apple.videotoolbox" OR subsystem BEGINSWITH "com.apple.gva" OR process == "VTDecoderXPCService" OR senderImagePath CONTAINS "AppleGVA" OR senderImagePath CONTAINS "IrisXe"' > "$OUT/qt-log.txt" 2>&1 &
     LP=$!
@@ -47,8 +51,8 @@ if [ "$1" = qt ]; then
     sleep 1
     kill $LP 2>/dev/null
     if [ -n "$J0" ] && [ -n "$J1" ] && [ "$J1" -gt "$J0" ]; then R="HARDWARE"; else R="software"; fi
-    echo "    QuickTime Player: hardware jobs $J0 -> $J1: $R" | tee -a "$OUT/paths.txt"
-    ioreg -l -w0 | grep -oE '"IrisXe-(VideoDecode|VideoEngine)" = "[^"]*"' >> "$OUT/info.txt"
+    echo "    QuickTime Player: hardware jobs $J0 -> $J1: $R, jobs not run $N1 -> $(vnorun)" | tee -a "$OUT/paths.txt"
+    ioreg -l -w0 | grep -oE '"IrisXe-(VideoDecode|VideoEngine|VideoUnresolved)" = "[^"]*"' >> "$OUT/info.txt"
     chown -R "$U" "$OUT"; zip -qr "$OUT.zip" "$OUT" && chown "$U" "$OUT.zip"
     echo; echo "== done: send $OUT.zip (in $(pwd))"
     exit 0

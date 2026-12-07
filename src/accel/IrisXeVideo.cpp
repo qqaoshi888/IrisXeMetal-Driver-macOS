@@ -540,6 +540,9 @@ static void xeCountsText(char *b, UInt32 len) {
 // Anything we cannot resolve (an unknown codec token, an unresolved patch address): the job is not run and the
 // stream fails (ok flag 0) - the app then decodes in software. 3 GPU timeouts in one boot: decoding switches off.
 static bool sDecodeOff;                  // after 3 timeouts
+// v0.70.29: unresolved patch entries by reason (applyCodecHAL)
+static UInt32 sUnNoId, sUnNoPitch, sUnPlane2, sUnExtra, sUnRange, sUnType, sUnSamples;
+static char sUnText[900];
 static UInt32 sVRowFixed;                // v0.69.8
 static UInt32 sVHangs, sVRun, sVFail, sVNoRun, sVBadPatch, sVUnknownTok, sVFences, sVOtherCtx, sVAttrFix;
 static UInt64 sVGpuUs;
@@ -559,6 +562,11 @@ static void videoPublish() {
              sStage, sDecodeOff ? " (OFF after 3 GPU timeouts)" : "", sVRun, sVRun ? sVGpuUs / sVRun : 0ULL, sVFail, sVHangs,
              sVNoRun, sVBadPatch, sVUnknownTok, sVFences, sVOtherCtx, sVAttrFix, sShadowed, sDetiled, sDetileUs, sDetiled ? sDetileTotUs / sDetiled : 0ULL, sDetileMaxUs, sVRowFixed, sVMapOk, sVMapFail, sVSelf);
     sVideoAccel->setProperty("IrisXe-VideoDecode", t);
+    char u[1100];                                                // v0.70.29
+    snprintf(u, sizeof(u), "unresolved patch entries: resource not found %u, no pitch %u, second plane %u, extra row/plane "
+             "offsets %u, outside the commands %u, unknown type %u | first ones:%s", sUnNoId, sUnNoPitch, sUnPlane2, sUnExtra,
+             sUnRange, sUnType, sUnText[0] ? sUnText : " none");
+    sVideoAccel->setProperty("IrisXe-VideoUnresolved", u);
 }
 int IrisXeVideoStage() { return sStage; }
 int IrisXeVideoSetStage(int v) {
@@ -629,6 +637,17 @@ static void rowFixJob(UInt32 *b, UInt32 n) {
     }
 }
 
+// v0.70.29: why patch entries stay unresolved (QuickTime test 7 Dec: ~1 in 6 jobs not run, the first seconds of a
+// video shake): counts per reason and the first 12 unresolved entries (raw), in IrisXe-VideoUnresolved
+static void unNote(const UInt32 *e, int why, UInt32 cmdDw) {
+    static const char *kWhy[6] = { "id", "pitch", "plane2", "extra", "range", "type" };
+    if (sUnSamples >= 12) return;
+    size_t o = strlen(sUnText);
+    if (o + 80 < sizeof(sUnText))
+        snprintf(sUnText + o, sizeof(sUnText) - o, " [%s t%u id%u/%u idx%u/%u +%x x%x/%x]", kWhy[why], (e[0] >> 1) & 7,
+                 e[1] & 0xFFFF, e[1] >> 16, (e[0] >> 5) & 0xFFFFF, cmdDw, e[2], e[3], e[4]);
+    sUnSamples++;
+}
 // the CodecHAL patch list, applied to the command buffer itself. Returns the number of entries it could not apply.
 // Memory-attribute dwords right after a patched address (small values, no address bits) lose the Gen12 compression
 // bits 9 / 10 (Apple's Gen11 values never mean compression on Gen12 surfaces we map).
@@ -658,8 +677,15 @@ static UInt32 applyCodecHAL(const UInt32 *tok, UInt32 sizeDw, void *task, void *
             default: good = false; break;
         }
         if (dw0 & 0x40000000) v >>= sh; else v <<= sh;
-        if ((dw0 & 0x80000000) && (e[3] | e[4])) good = false;
-        if (!good || idx + (type == 0 ? 1 : 0) >= cmdDw) { bad++; continue; }
+        bool extra = (dw0 & 0x80000000) && (e[3] | e[4]);
+        if (extra) good = false;
+        if (!good || idx + (type == 0 ? 1 : 0) >= cmdDw) {          // v0.70.29: the reason
+            int why = type > 2 ? 5 : extra ? 3 : !va1 ? 0 : (type == 1 && !p1) ? 1 : (type == 2 && (!va2 || !p1)) ? 2 : 4;
+            switch (why) { case 0: sUnNoId++; break; case 1: sUnNoPitch++; break; case 2: sUnPlane2++; break;
+                           case 3: sUnExtra++; break; case 4: sUnRange++; break; default: sUnType++; }
+            unNote(e, why, cmdDw);
+            bad++; continue;
+        }
         UInt64 full = v + e[2];
         if (type == 0) {
             cmd[idx] = (UInt32)full;
