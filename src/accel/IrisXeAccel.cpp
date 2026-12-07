@@ -423,7 +423,7 @@ static int sysctlLean SYSCTL_HANDLER_ARGS {
     int v = gIrisXeLean;
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr) return err;
-    if (v < 0 || v > 5) return EINVAL;
+    if (v < 0 || v > 4) return EINVAL;                       // v0.70.26: 5 removed (wrong pictures, 6 Dec)
     gIrisXeLean = v;
     return 0;
 }

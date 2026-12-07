@@ -375,7 +375,9 @@ bool IrisXeProbe::gpuStart(IOPCIDevice *pci) {
     sBatchTrim = mtlBatchTrimOK() && !PE_parse_boot_argn("-irisxebatchfull", nullptr, 0);   // v0.56.8
     sLeanOK = mtlLeanTemplateOK();                                                         // v0.70.17
     sLean4OK = sLeanOK && mtlLean4TemplateOK() && !PE_parse_boot_argn("-irisxenolean4", nullptr, 0);   // v0.70.23
-    sNpOK = sLean4OK && mtlNpTemplateOK() && !PE_parse_boot_argn("-irisxenolean5", nullptr, 0);         // v0.70.25
+    // v0.70.25 lean 5; v0.70.26: off for good - leaving out the drawing rectangle / depth packets broke the pictures
+    // (6 Dec: draws clipped to ~1000 pixels, menu bar and Dock missing). Kept only behind -irisxelean5 for research.
+    sNpOK = sLean4OK && mtlNpTemplateOK() && PE_parse_boot_argn("-irisxelean5", nullptr, 0);
     sFixedOK = sLeanOK && btpVA && mtlBatchOK && mtlFixedTemplateOK() && !PE_parse_boot_argn("-irisxenofixed", nullptr, 0);   // v0.70.21
     rcsOn = rcsVA && !PE_parse_boot_argn("-irisxenorcs", nullptr, 0);
     cptWanted = rcsOn && PE_parse_boot_argn("-irisxecompute", nullptr, 0);
