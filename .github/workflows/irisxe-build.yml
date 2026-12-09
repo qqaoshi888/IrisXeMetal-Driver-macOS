@@ -1,12 +1,16 @@
 name: IrisXe build
 
 on:
+  # every push to main and every pull request is built, so testers always find a fresh artifact
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version number"
-        required: true
-        default: "0.70.30"
+        description: "Version number (empty = the one in the Makefile)"
+        required: false
+        default: ""
 
 jobs:
   build:
@@ -14,6 +18,14 @@ jobs:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
+
+      - name: Version
+        id: ver
+        run: |
+          V="${{ inputs.version }}"
+          [ -n "$V" ] || V=$(sed -n 's/^VERSION ?= *//p' Makefile | head -1)
+          echo "Version: $V"
+          echo "v=$V" >> "$GITHUB_OUTPUT"
 
       - name: Show toolchain
         run: |
@@ -29,7 +41,7 @@ jobs:
           "$LC" --link-static --system-libs
 
       - name: Build kexts, Metal driver and tools
-        run: make VERSION="${{ inputs.version }}"
+        run: make VERSION="${{ steps.ver.outputs.v }}"
 
       - name: Check binaries
         run: |
@@ -73,9 +85,9 @@ jobs:
           cp scripts/install-*.sh scripts/irisxe-pipe-test.sh scripts/irisxe-fulltest.sh scripts/irisxe-linetest.sh scripts/irisxe-pstest.sh scripts/irisxe-wallpapertest.sh scripts/irisxe-videotest.sh scripts/irisxe-videodecode.sh scripts/irisxe-brighttest.sh scripts/irisxe-lidtest.sh scripts/irisxe-bootlog.sh scripts/irisxe-apptest.sh scripts/irisxe-bravetest.sh scripts/irisxe-speedtest.sh scripts/irisxe-batchtest.sh scripts/irisxe-hangdump.sh scripts/irisxe-airdump.sh scripts/irisxe-fps.sh scripts/irisxe-profile.sh scripts/irisxe-animtest.sh build/
           cd build
           chmod +x install-*.sh
-          zip -r "IrisXe-${{ inputs.version }}.zip" irisxe-pipe-test.sh irisxe-fulltest.sh irisxe-linetest.sh irisxe-pstest.sh irisxe-wallpapertest.sh irisxe-videotest.sh irisxe-videodecode.sh irisxe-brighttest.sh irisxe-lidtest.sh irisxe-bootlog.sh irisxe-apptest.sh irisxe-bravetest.sh irisxe-speedtest.sh irisxe-batchtest.sh irisxe-hangdump.sh irisxe-airdump.sh irisxe-fps.sh irisxe-profile.sh irisxe-animtest.sh irisxe-vtdecode install-all.sh install-accel.sh install-fb.sh install-bundle.sh install-core.sh install-agdc.sh install-kext-common.sh irisxe-mps-research.txt IrisXeCore.kext IrisXeFB.kext IrisXeAccel.kext IrisXeAGDC.kext irisxe-agdctest IrisXeMTLDriver.bundle irisxe-metaltest irisxe-kernels.metallib irisxe-kernels.ll irisxe-mtkdemo irisxe-mtkdemo.metallib
+          zip -r "IrisXe-${{ steps.ver.outputs.v }}.zip" irisxe-pipe-test.sh irisxe-fulltest.sh irisxe-linetest.sh irisxe-pstest.sh irisxe-wallpapertest.sh irisxe-videotest.sh irisxe-videodecode.sh irisxe-brighttest.sh irisxe-lidtest.sh irisxe-bootlog.sh irisxe-apptest.sh irisxe-bravetest.sh irisxe-speedtest.sh irisxe-batchtest.sh irisxe-hangdump.sh irisxe-airdump.sh irisxe-fps.sh irisxe-profile.sh irisxe-animtest.sh irisxe-vtdecode install-all.sh install-accel.sh install-fb.sh install-bundle.sh install-core.sh install-agdc.sh install-kext-common.sh irisxe-mps-research.txt IrisXeCore.kext IrisXeFB.kext IrisXeAccel.kext IrisXeAGDC.kext irisxe-agdctest IrisXeMTLDriver.bundle irisxe-metaltest irisxe-kernels.metallib irisxe-kernels.ll irisxe-mtkdemo irisxe-mtkdemo.metallib
 
       - uses: actions/upload-artifact@v4
         with:
-          name: IrisXe-${{ inputs.version }}
-          path: build/IrisXe-${{ inputs.version }}.zip
+          name: IrisXe-${{ steps.ver.outputs.v }}
+          path: build/IrisXe-${{ steps.ver.outputs.v }}.zip

@@ -499,6 +499,18 @@ static int sysctlVideo SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, irisxe_video, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlVideo, "I",
             "hardware video decoding: 0 record only, 1 self-test, 2 decode + record, 3 decode");
+// v0.70.32: sudo sysctl debug.irisxe_hevc=1 - offer HEVC to VideoToolbox and RECORD its streams (never run on the GPU
+// yet: Gen12 needs translated HCP commands). 0 = not offered. Off at every boot.
+extern int IrisXeVideoHevc();
+extern int IrisXeVideoSetHevc(int v);
+static int sysctlHevc SYSCTL_HANDLER_ARGS {
+    int v = IrisXeVideoHevc();
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    return IrisXeVideoSetHevc(v);
+}
+SYSCTL_PROC(_debug, OID_AUTO, irisxe_hevc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlHevc, "I",
+            "HEVC decoding: 0 not offered, 1 offered + record only (nothing runs on the GPU)");
 static bool sSysctlOn;
 void IrisXeRegisterSysctl() {
     if (sSysctlOn) return;
@@ -518,6 +530,7 @@ void IrisXeRegisterSysctl() {
     sysctl_register_oid(&sysctl__debug_irisxe_pstest);      // v0.63.2
     sysctl_register_oid(&sysctl__debug_irisxe_vcstest);     // v0.67.0
     sysctl_register_oid(&sysctl__debug_irisxe_video);       // v0.69.0
+    sysctl_register_oid(&sysctl__debug_irisxe_hevc);        // v0.70.32
     sSysctlOn = true;
 }
 

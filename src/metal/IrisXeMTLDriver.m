@@ -1006,7 +1006,11 @@ static NSUInteger xe_align64(id self, SEL _cmd, NSUInteger pf) { return 64; }   
 // A file with no names ("# none") turns the list off. Sandboxed programs may not be allowed to read the file: then
 // the built-in list applies to them.
 // v0.66.1: + WallpaperMacintoshExtension (the "Macintosh" dynamic wallpaper: WallpaperDestinationError 0 without it)
-static const char *kBuiltinApps[] = { "WallpaperSequoiaExtension", "WallpaperMacintoshExtension", NULL };
+// v0.70.31: + QuickTime Player - VideoToolbox lists our hardware decoder only when a Metal device of the CLIENT process
+// has the decoder's registry key; with our device hidden QuickTime decoded in software (7 Dec: with QuickTime_Player in
+// NVRAM irisxe-apps -> hardware, 306 jobs / 8 s, VTDecoderXPCService 8% instead of 17-30%). Safari cannot be helped:
+// its GPU process sandbox runs GPU drivers only from /System/Library (file-map-executable denied in /Library/GPUBundles).
+static const char *kBuiltinApps[] = { "WallpaperSequoiaExtension", "WallpaperMacintoshExtension", "QuickTime Player", NULL };
 static int gListSource;                                  // 0 none, 1 file, 2 built-in, 3 NVRAM (for the log)
 // v0.68.22: the accelerator's property IrisXe-Apps (from NVRAM irisxe-apps, space separated) - readable by sandboxed
 // apps, which cannot open /Library/Preferences/irisxe-apps (apps test, 24 Nov 2026: every app "device hidden")

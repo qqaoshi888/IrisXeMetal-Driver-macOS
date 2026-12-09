@@ -16,6 +16,8 @@ extern "C" IOExternalMethod *_ZN15IOAccelContext226getTargetAndMethodForIndexEPP
 // ---------------------------------------------------------------- test switch (one boot)
 static bool sVideoTest;
 static void videoPublish();             // v0.69.0 (below)
+static int sHevc;                       // v0.70.32: debug.irisxe_hevc (HEVC record mode)
+static void hevcPublish();
 static int sStage;                      // debug.irisxe_video 0..3 (v0.70.0: 3 from the start)
 static IrisXeAccelerator *sVideoAccel;
 bool IrisXeVideoTestOn() { return sVideoTest; }
@@ -57,6 +59,7 @@ void IrisXeVideoTestStart(IrisXeAccelerator *accel) {
                                        "0 record only (nothing on the GPU), 1 self-test, 2 decode + record, 3 decode (default) "
                                        "| boot-arg -irisxenovideo: off (IrisXe-VideoDecode, IrisXe-VideoEngine)");
     videoPublish();
+    hevcPublish();                                   // v0.70.32
 }
 
 // ---------------------------------------------------------------- the record
@@ -133,6 +136,7 @@ static void recordToken(const UInt8 *info, UInt32 ctype) {
     if (g < 16 && k < 8) sTokCount[g][k]++;
     // the first 3 tokens of each kind are dumped (header, data, and the command dwords they point at)
     bool dump = g < 16 && k < 8 && sTokCount[g][k] <= 3 && sDumps < 40;
+    if (sHevc && g < 16 && k < 8 && sTokCount[g][k] <= 12 && sDumps < 160) dump = true;   // v0.70.32: HEVC record
     if (dump) {
         sDumps++;
         recAdd("\n#%u ctx 0x%x token 0x%04x size %u off 0x%x cmdbase %p size 0x%llx:", sTokens, ctype, id, sz, off, base, cmdSize);
@@ -612,6 +616,64 @@ int IrisXeVideoSetStage(int v) {
     videoPublish();
     return 0;
 }
+// v0.70.32: HEVC, step 1 of 3 - RECORD ONLY. sudo sysctl debug.irisxe_hevc=1 offers HEVC to VideoToolbox (Apple's
+// Ice Lake caps: IOGVAHEVCDecode "2", profiles 1 2 3, level 186) and starts a fresh record; the HEVC streams of Apple's
+// Gen11 driver are recorded but NEVER run: Gen12's HCP commands have other sizes (HCP_PIPE_MODE_SELECT 6 -> 7 dwords,
+// HCP_SURFACE_STATE 4 -> 5, HCP_PIC_STATE 38 -> 41, HCP_SLICE_STATE 11 -> 13, HCP_TILE_CODING 16 -> 20), so they would
+// hang the video engine. The stream fails, the app sees an error. 0 = HEVC no longer offered. Off at every boot.
+// Step 2 (the translator) is built from this record.
+static UInt32 sHevcSeen, sHevcRec, sHevcSkip;
+static void hevcPublish() {
+    if (!sVideoAccel) return;
+    char t[300];
+    snprintf(t, sizeof(t), "HEVC %s | HEVC streams seen %u, recorded %u, not run %u (no Gen12 translator yet)",
+             sHevc ? "offered to VideoToolbox (record only: sudo sysctl debug.irisxe_hevc=0 to stop)" : "not offered (software)",
+             sHevcSeen, sHevcRec, sHevcSkip);
+    sVideoAccel->setProperty("IrisXe-VideoHEVC", t);
+}
+int IrisXeVideoHevc() { return sHevc; }
+int IrisXeVideoSetHevc(int v) {
+    if (v < 0 || v > 1) return EINVAL;
+    if (!sVideoAccel) return ENODEV;
+    if (v && !sHevc) {
+        recLock();                                   // a fresh record: the HEVC streams and their tokens
+        sRecLen = 0; sRec[0] = 0; sDumps = 0;
+        bzero(sTokCount, sizeof(sTokCount));
+        recUnlock();
+        for (int k = 0; k < 32; k++) { char key[24]; snprintf(key, sizeof(key), "IrisXe-VideoRec%d", k); sVideoAccel->removeProperty(key); }
+        sHevcRec = 0;
+        OSDictionary *caps = OSDictionary::withCapacity(2), *per = OSDictionary::withCapacity(3);
+        OSArray *prof = OSArray::withCapacity(3);
+        for (int pr = 1; pr <= 3; pr++) {
+            OSNumber *n = OSNumber::withNumber(pr, 32), *lv = OSNumber::withNumber(186, 32);
+            OSDictionary *d = OSDictionary::withCapacity(1);
+            char key[4]; snprintf(key, sizeof(key), "%d", pr);
+            if (d && lv) d->setObject("VTMaxDecodeLevel", lv);
+            if (per && d) per->setObject(key, d);
+            if (prof && n) prof->setObject(n);
+            OSSafeReleaseNULL(n); OSSafeReleaseNULL(lv); OSSafeReleaseNULL(d);
+        }
+        if (caps && per) caps->setObject("VTPerProfileDetails", per);
+        if (caps && prof) caps->setObject("VTSupportedProfileArray", prof);
+        if (caps) sVideoAccel->setProperty("IOGVAHEVCDecodeCapabilities", caps);
+        sVideoAccel->setProperty("IOGVAHEVCDecode", "2");
+        OSSafeReleaseNULL(caps); OSSafeReleaseNULL(per); OSSafeReleaseNULL(prof);
+    } else if (!v && sHevc) {
+        sVideoAccel->removeProperty("IOGVAHEVCDecode");
+        sVideoAccel->removeProperty("IOGVAHEVCDecodeCapabilities");
+    }
+    sHevc = v;
+    hevcPublish();
+    IrisXeVideoRecordPublish(sVideoAccel);
+    return 0;
+}
+// an HEVC (or VP9) stream: holds an HCP_PIPE_MODE_SELECT header (type 3, pipeline 2, opcode 7, sub-opcodes 0/0) with
+// a sane length (Gen11: 6 dwords -> 0x73800004). The whole dword must match, so an address in an H.264 stream that
+// happens to start with 0x7380 does not count (H.264 streams must keep running).
+static bool hcpStream(const UInt32 *c, UInt32 n) {
+    for (UInt32 k = 0; k < n; k++) if (c[k] >= 0x73800003u && c[k] <= 0x73800006u) return true;
+    return false;
+}
 static bool videoBatchReady() {
     if (sVBatch) return true;
     if (!sVJobLock) sVJobLock = IOLockAlloc();
@@ -892,7 +954,35 @@ IRISXE_SLOT_RET IrisXeVideoContext::endCommandStream(IOAccelCommandStreamInfo &i
             IrisXeVideoRecordPublish(sVideoAccel);
         }
     }
-    if (sStage >= 2) videoRunStream(i);                       // v0.69.0
+    bool hcp = false;
+    {   // v0.70.32: HEVC / VP9 streams: recorded (first 3 after debug.irisxe_hevc=1), never run on the GPU
+        UInt8 *p = (UInt8 *)&i;
+        const UInt8 *base = *(const UInt8 * const *)(p + 0x08);
+        UInt64 size = *(const UInt64 *)(p + 0x10);
+        UInt32 off = *(const UInt32 *)(p + 0x30) & ~3u, n = *(const UInt32 *)(p + 0x34);
+        if (n && base && off + 4ull * n <= size && hcpStream((const UInt32 *)(base + off), n)) {
+            hcp = true; sHevcSeen++;
+            if (sHevc && sHevcRec < 3) {
+                sHevcRec++;
+                const UInt32 *c = (const UInt32 *)(base + off);
+                recLock();
+                recAdd("\n#hevc stream %u ctx 0x%x dwords %u off 0x%x:", sHevcRec, xeType, n, off);
+                UInt32 lim = n < 6000 ? n : 6000;
+                for (UInt32 k = 0; k < lim; ) {
+                    if (!c[k]) { UInt32 z = 0; while (k < lim && !c[k]) { z++; k++; } recAdd(" z%u", z); }
+                    else recAdd(" %x", c[k++]);
+                }
+                recAdd("\n");
+                recUnlock();
+                IrisXeVideoRecordPublish(sVideoAccel);
+            }
+            sHevcSkip++;
+            p[0x3c] = 0;                                     // the stream failed: the VA driver gets an error
+            videoPassFence(this, xeFence);
+            hevcPublish();
+        }
+    }
+    if (!hcp && sStage >= 2) videoRunStream(i);              // v0.69.0
     IRISXE_SLOT_RET r = IOAccelVideoContext2::endCommandStream(i);
     xeCount("end", xeType, (UInt32)r);
     return r;

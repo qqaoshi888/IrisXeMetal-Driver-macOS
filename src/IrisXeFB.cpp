@@ -259,6 +259,7 @@ void IrisXeFB::readFirmwareLink() {
     char rep[300];
     if (okBw && okLc && (lanes == 1 || lanes == 2 || lanes == 4) && (stdBw || rsValid)) {
         fwLinkBw = stdBw ? bw : 0; fwRateSel = stdBw ? 0 : rs; fwLanes = lanes; fwEnhanced = (lc & 0x80) != 0;
+        fwLinkKHz = stdBw ? (UInt32)bw * 27000 : rateKHz / 10;   // v0.70.32: 0x0A -> 270000; table 4.32 Gbps -> 432000
         fwLinkRead = true;
         snprintf(rep, sizeof(rep), "from firmware: %s 0x%02x%s, %u lanes, enhanced framing %s | DDI_BUF_CTL width %u lanes | "
                  "DPCD 0x100=%02x 0x101=%02x 0x115=%02x | panel rates (Gbps): %s",
@@ -737,6 +738,41 @@ void IrisXeFB::snapshotDisplay(const char *regsKey, const char *phyKey, bool wit
     }
 }
 
+// v0.70.32: the timing the firmware really programmed on transcoder A (what the panel shows now): totals and sync from
+// TRANS_HTOTAL / VTOTAL / HSYNC / VSYNC, pixel clock = LINK_M / LINK_N x link clock (i915 intel_dotclock_calculate).
+// This Xiaomi (Ubuntu i915 dump, 7 Dec): LINK_M 329184, LINK_N 524288, link 432000 kHz -> 271240 kHz, 2720 x 1662 ->
+// 60.00 Hz = EDID. Panels whose first EDID timing is NOT the mode the firmware chose (high refresh panels: 60 Hz first
+// timing with 120/144/165 Hz running, or the other way round) were told the wrong refresh rate before.
+bool IrisXeFB::hardwareTiming(IODetailedTimingInformationV2 *t, char *why, size_t whyLen) {
+    if (!mmio) { snprintf(why, whyLen, "no registers"); return false; }
+    UInt32 ht = readReg(0x60000), hs = readReg(0x60008), vt = readReg(0x6000C), vs = readReg(0x60014);
+    UInt32 lm = readReg(0x60040) & 0xFFFFFF, ln = readReg(0x60044) & 0xFFFFFF;
+    UInt32 hAct = (ht & 0xFFFF) + 1, hTot = (ht >> 16) + 1, vAct = (vt & 0xFFFF) + 1, vTot = (vt >> 16) + 1;
+    UInt32 hsS = (hs & 0xFFFF) + 1, hsE = (hs >> 16) + 1, vsS = (vs & 0xFFFF) + 1, vsE = (vs >> 16) + 1;
+    if (!fwLinkRead || !fwLinkKHz || !lm || !ln) {
+        snprintf(why, whyLen, "link clock unknown (link read %d, %u kHz, M %u N %u)", fwLinkRead, fwLinkKHz, lm, ln);
+        return false;
+    }
+    if (hAct != width || vAct != height || hTot <= hAct || vTot <= vAct || hTot > 16384 || vTot > 16384) {
+        snprintf(why, whyLen, "registers %ux%u total %ux%u do not match the screen %ux%u", hAct, vAct, hTot, vTot, width, height);
+        return false;
+    }
+    UInt64 pclk = (UInt64)lm * fwLinkKHz * 1000ULL / ln;          // Hz
+    UInt64 mHz = pclk * 1000ULL / ((UInt64)hTot * vTot);
+    if (mHz < 23000 || mHz > 360000) { snprintf(why, whyLen, "odd refresh %llu mHz", mHz); return false; }
+    bzero(t, sizeof(*t));
+    t->pixelClock = pclk;
+    t->horizontalActive = hAct; t->horizontalBlanking = hTot - hAct;
+    t->verticalActive = vAct;   t->verticalBlanking = vTot - vAct;
+    bool hsOK = hsS > hAct && hsE > hsS && hsE <= hTot, vsOK = vsS > vAct && vsE > vsS && vsE <= vTot;
+    t->horizontalSyncOffset = hsOK ? hsS - hAct : 48;  t->horizontalSyncPulseWidth = hsOK ? hsE - hsS : 32;
+    t->verticalSyncOffset   = vsOK ? vsS - vAct : 3;   t->verticalSyncPulseWidth   = vsOK ? vsE - vsS : 6;
+    t->horizontalSyncConfig = kIOSyncPositivePolarity; t->verticalSyncConfig = kIOSyncPositivePolarity;
+    snprintf(why, whyLen, "%llu.%02llu Hz from the registers (pixel clock %llu kHz, total %ux%u, link %u kHz)",
+             mHz / 1000, mHz / 10 % 100, pclk / 1000, hTot, vTot, fwLinkKHz);
+    return true;
+}
+
 // Native timing from the first EDID detailed timing descriptor, else synthesized.
 void IrisXeFB::buildNativeTiming() {
     bzero(&nativeTiming, sizeof(nativeTiming));
@@ -770,6 +806,30 @@ void IrisXeFB::buildNativeTiming() {
         t->verticalSyncPulseWidth   = 6;
         t->horizontalSyncConfig     = kIOSyncPositivePolarity;
         t->pixelClock = (UInt64)(width + 160) * (UInt64)(height + 46) * 60ULL;
+    }
+    // v0.70.32: the refresh rate really running wins when it differs from the EDID's first timing by more than 1 %
+    {
+        IODetailedTimingInformationV2 hw;
+        char why[160];
+        UInt32 eRate = refreshFixed(t);
+        bool fromEdid = pclk10k && t->horizontalActive == width && t->verticalActive == height;
+        char rep[300];
+        if (hardwareTiming(&hw, why, sizeof(why))) {
+            UInt32 hRate = refreshFixed(&hw);
+            UInt32 diff = hRate > eRate ? hRate - eRate : eRate - hRate;
+            bool use = !fromEdid || (UInt64)diff * 100 > (UInt64)eRate;
+            if (use) *t = hw;
+            snprintf(rep, sizeof(rep), "%s | EDID first timing %u.%02u Hz%s -> using the %s", why, eRate >> 16,
+                     (UInt32)(((UInt64)(eRate & 0xFFFF) * 100) >> 16), fromEdid ? "" : " (not used: other size)",
+                     use ? "registers" : "EDID (same rate)");
+        } else snprintf(rep, sizeof(rep), "registers not usable (%s) -> %s, %u.%02u Hz", why,
+                        fromEdid ? "EDID first timing" : "made-up 60 Hz timing", eRate >> 16,
+                        (UInt32)(((UInt64)(eRate & 0xFFFF) * 100) >> 16));
+        setProperty("IrisXe-Refresh", rep);
+        UInt32 r = refreshFixed(t);
+        UInt64 us = r ? (1000000ULL << 16) / r : 16667;           // one refresh in microseconds (display pipe fallback)
+        if (us < 2700 || us > 43000) us = 16667;
+        setProperty("IrisXe-FrameUS", us, 32);
     }
     t->minPixelClock = t->pixelClock;
     t->maxPixelClock = t->pixelClock;

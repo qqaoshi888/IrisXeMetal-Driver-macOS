@@ -16,6 +16,51 @@ if [ "$1" = prepare ]; then
     echo "Hardware video decoding is on at every boot - no 'prepare' needed. Just run: sudo bash irisxe-videodecode.sh"
     exit 0
 fi
+# v0.70.32: sudo bash irisxe-videodecode.sh v32 movie.mp4   - the whole v0.70.32 check in one run (about 2 minutes):
+#   1 refresh rate (what the driver read from the panel), 2 QuickTime Player plays the movie 8 s by itself (built-in
+#   list: hardware without NVRAM irisxe-apps?), 3 HEVC record: HEVC offered for this test only (debug.irisxe_hevc=1),
+#   HEVC clips decoded, Apple's HEVC commands recorded (NOT run on the GPU), then HEVC off again. No restart.
+if [ "$1" = v32 ]; then
+    U=$(stat -f %Su /dev/console)
+    MOVIE="$2"
+    if [ -z "$MOVIE" ] || [ ! -f "$MOVIE" ]; then echo "Name a movie file: sudo bash irisxe-videodecode.sh v32 (then drag the .mp4 into Terminal)"; exit 1; fi
+    OUT="irisxe-v32-$(date +%H%M%S)"
+    mkdir -p "$OUT"; chown "$U" "$OUT"
+    chmod +x ./irisxe-vtdecode; xattr -c ./irisxe-vtdecode 2>/dev/null
+    vjobs() { ioreg -l -w0 | grep -o '"IrisXe-VideoDecode" = "[^"]*"' | head -1 | sed -E 's/.*jobs run ([0-9]+).*/\1/'; }
+    echo "1/3 refresh rate"
+    {
+        sw_vers; kextstat 2>/dev/null | grep -i irisxe | awk '{print $6, $7}'
+        echo "NVRAM irisxe-apps: $(nvram irisxe-apps 2>/dev/null | cut -f2)"
+        ioreg -l -w0 | grep -oE '"(IrisXe-Apps|IrisXe-Refresh|IrisXe-FrameUS|IrisXe-LinkConfig)" = ("[^"]*"|[0-9]+)'
+        ioreg -l -w0 | grep -oE '"IrisXe-DisplayPipe[A-Za-z]*" = "[^"]*"' | head -3
+    } > "$OUT/info.txt" 2>&1
+    grep -E "IrisXe-Refresh|IrisXe-FrameUS" "$OUT/info.txt"
+    echo "2/3 QuickTime Player (opens, plays 8 seconds, closes by itself - don't touch anything)"
+    J0=$(vjobs)
+    sudo -u "$U" open -a "QuickTime Player" "$MOVIE"
+    sleep 3
+    sudo -u "$U" osascript -e 'tell application "QuickTime Player" to play document 1' > /dev/null 2>&1
+    sleep 4
+    top -l 2 -s 2 -n 8 -o cpu -stats command,cpu > "$OUT/qt-cpu.txt" 2>&1
+    J1=$(vjobs)
+    sudo -u "$U" osascript -e 'tell application "QuickTime Player" to quit' > /dev/null 2>&1
+    if [ -n "$J0" ] && [ -n "$J1" ] && [ "$J1" -gt "$J0" ]; then R="HARDWARE"; else R="software"; fi
+    echo "    QuickTime Player: hardware jobs $J0 -> $J1: $R" | tee "$OUT/result.txt"
+    echo "3/3 HEVC record (about 1 minute)"
+    sysctl debug.irisxe_hevc=1 > /dev/null 2>&1 || echo "    debug.irisxe_hevc missing: is v0.70.32 installed?" | tee -a "$OUT/result.txt"
+    sleep 1
+    sudo -u "$U" ./irisxe-vtdecode --hevc "$MOVIE" "$OUT" 2>&1 | tee "$OUT/hevc.txt"
+    sleep 1
+    ioreg -l -w0 | grep -oE '"IrisXe-VideoRec[0-9]+" = "[^"]*"' | sed -E 's/^"IrisXe-VideoRec([0-9]+)"/\1 &/' | sort -n | cut -d' ' -f2- > "$OUT/hevc-record.txt"
+    ioreg -l -w0 | grep -oE '"(IrisXe-VideoHEVC|IrisXe-VideoDecode|IrisXe-VideoSummary|IrisXe-VideoCounts|IOGVAHEVCDecode)" = "[^"]*"' >> "$OUT/info.txt"
+    sysctl debug.irisxe_hevc=0 > /dev/null 2>&1
+    ioreg -l -w0 | grep -oE '"IrisXe-VideoHEVC" = "[^"]*"' | tee -a "$OUT/result.txt"
+    echo "    HEVC record: $(grep -o '#hevc stream' "$OUT/hevc-record.txt" | wc -l | tr -d ' ') streams" | tee -a "$OUT/result.txt"
+    chown -R "$U" "$OUT"; zip -qr "$OUT.zip" "$OUT" && chown "$U" "$OUT.zip"
+    echo; echo "== done: send $OUT.zip (in $(pwd))"
+    exit 0
+fi
 # v0.70.31: sudo bash irisxe-videodecode.sh safari movie.mp4  (v0.70.31c: + sandbox rules, log since start)
 #   Does Safari decode on the GPU? Checks the app list (NVRAM irisxe-apps -> IrisXe-Apps, must name
 #   com.apple.WebKit.GPU and be active since the last restart), opens the movie in Safari for 12 s, counts our

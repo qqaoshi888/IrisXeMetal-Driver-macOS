@@ -1,0 +1,84 @@
+# IrisXe driver: status and plan
+
+Last updated: 9 December 2026. Hardware: Intel Tiger Lake Iris Xe (`8086:9a49`). Tested on macOS Sequoia 15.8.1 (Xiaomi laptop, 2560×1600 60 Hz eDP panel).
+
+## 1. Where things stand
+
+| Version | Where | State |
+|---|---|---|
+| 0.70.30 | `main` before 0.70.32 | Last build tested on hardware |
+| 0.70.32 | newest | QuickTime Player on the built-in GPU list, refresh rate read from the hardware, HEVC step 1 (record only, opt-in), CI on every push / pull request, these docs. Built by CI, **not yet tested on hardware** |
+
+**Works:** built-in panel at native resolution with HiDPI, brightness, sleep/wake (eDP link retrained with the firmware's own rate and lanes, any panel), Metal for WindowServer and most apps, live wallpapers, hardware H.264 decoding (identical pictures to the software decoder, safe recovery from hangs).
+
+**Not yet:** HEVC / VP9 decoding, HDMI and USB-C displays, smooth 60 fps in heavy animations (about 30–37 fps now), every app on the GPU, testing on Tahoe.
+
+**Will not be fixed:** Safari hardware video decoding. Safari's GPU process sandbox runs GPU drivers only from `/System/Library` (`file-map-executable` is denied for `/Library/GPUBundles`), so it can never load our Metal driver. Safari plays video fine in software. Moving the driver into the sealed system volume would fix it, but it needs more of macOS's security turned off and has to be redone after every update, so we don't do it.
+
+## 2. Remaining work, in order
+
+Each step is one build and one test round. One risky change per build. Every test is a script that collects a zip, so a tester only runs one command.
+
+### 2.1 Finish 0.70.32 (easy, ready)
+- Build, install, restart, then run `sudo bash irisxe-videodecode.sh v32 movie.mp4`.
+- Expected: QuickTime `HARDWARE` without NVRAM `irisxe-apps`; `IrisXe-Refresh` says the registers and the EDID agree (60 Hz on the Xiaomi); a few `#hevc stream` entries in `hevc-record.txt`.
+- If VideoToolbox does not offer HEVC with the live properties, step 2 moves the HEVC properties to the accelerator's start (NVRAM switch + restart).
+
+### 2.2 HEVC decoding (medium-hard, 2–4 builds)
+Apple's Ice Lake (Gen11) video driver writes the commands; Tiger Lake (Gen12) needs different sizes for the HCP commands:
+
+| Command | Gen11 dwords | Gen12 dwords |
+|---|---|---|
+| HCP_PIPE_MODE_SELECT | 6 | 7 |
+| HCP_SURFACE_STATE | 4 | 5 |
+| HCP_PIC_STATE | 38 | 41 |
+| HCP_SLICE_STATE | 11 | 13 |
+| HCP_TILE_CODING | 16 | 20 |
+
+1. 0.70.32 records real HEVC streams (done in code).
+2. Translator: rewrite each HCP command from the Gen11 layout into the Gen12 one (layouts: Intel media-driver `mhw_vdbox_hcp_hwcmd_g11_X` and `_g12_X`), move the CodecHAL patch offsets that point behind a grown command, then run on VCS0 the way H.264 does.
+3. Compare test: `irisxe-vtdecode --compare` decodes the same frames in software and hardware; must be identical. Then on by default.
+4. HuC firmware is not needed for decoding with the long format Apple uses (checked earlier).
+
+### 2.3 VP9 (after HEVC)
+Same HCP engine on Gen12, so most of the translator is shared. Ubuntu's `vainfo` on this laptop shows VP9 profiles 0–3 and AV1 profile 0 in hardware. Only worth doing after HEVC works.
+
+### 2.4 Refresh rates for other panels (done in 0.70.32 code, needs testers)
+- The driver now reads the timing the firmware set (`TRANS_HTOTAL/VTOTAL`, `LINK_M/N` × link clock) and uses it when it differs from the EDID's first timing by more than 1 %. Checked against Ubuntu's i915 register dump on the Xiaomi: 271240 kHz, 2720×1662, 60.00 Hz.
+- The display pipe's fallback timer, once-a-second work and stutter meter now use the panel's real refresh instead of a fixed 60 Hz.
+- Limit: the driver still shows the mode the firmware chose; it cannot switch modes. Switching between refresh rates (for example 60/120 Hz in Settings) needs real mode setting = part of the HDMI work.
+- Testers with 90/120/144/165 Hz panels: send `ioreg -l -w0 | grep IrisXe-Refresh`.
+
+### 2.5 HDMI and USB-C displays (hard, several builds, needs a screen)
+Known from the Xiaomi's VBT (Ubuntu capture): HDMI socket = **DDI B** (combo PHY B, DDC pin 2, child device type `0x60d2`); USB-C = DP-D / DP-E (Type-C ports TC1/TC2, DP alt mode, HDMI capable). Other laptops differ: read their VBT.
+1. Hot-plug detection on DDI B (SDE interrupt / `SHOTPLUG_CTL_DDI`), read the EDID over GMBUS pin 2.
+2. Mode setting on a free pipe/transcoder: combo PHY B in HDMI mode, DPLL for the TMDS clock, `TRANS_DDI_FUNC_CTL` HDMI mode, plane on pipe B. Values from i915 (`intel_ddi.c`, `intel_hdmi.c`, `intel_combo_phy.c`, `intel_dpll_mgr.c`).
+3. A second `IOFramebuffer` for macOS, then the display pipe for it.
+4. Testers need a TV or monitor. Collect register dumps with `scripts/irisxe-linux-info.sh hdmi` on Ubuntu while HDMI is plugged in; it shows exactly what i915 programs.
+
+### 2.6 Smooth 60 fps (hard, the big redesign)
+Measured: at 60 fps the big WindowServer command buffer must take under 8 ms; it takes about 12 ms (job time ~8 ms, lookups 1.3–2.3 ms, parse ~3 ms). Ubuntu's Mesa on the same laptop: 4 blurred windows at **1847 fps** (0.54 ms per frame) at ~1200 MHz, so the hardware is fast enough and the cost is our driver.
+
+The reason (from Mesa batch dumps, `INTEL_DEBUG=bat`): Mesa sends only the state that changed, **79–101 dwords per draw**, and stalls only on a real read-after-write (render target flush + CS stall before a blur reads what was just drawn). We send the full **369-dword template** per draw.
+
+Plan:
+1. Dirty-state tracking: keep the last state sent per context; emit only packets that changed (viewport, blend, surface/sampler pointers, shaders, vertex buffers).
+2. Stall only where Mesa does (render target → texture reuse).
+3. Cheaper resource lookups (cache per command buffer) and a faster parser.
+4. Measure with `irisxe-animtest.sh` after each step; keep each step behind a sysctl until tested.
+
+Already tried and dropped: draw queue (pixel boxes), lean level 5 (clipped draws), fill-read blend trick (no gain).
+
+### 2.7 More apps on the GPU
+Apps run on our Metal device only when listed (built-in list, `/Library/Preferences/irisxe-apps`, or NVRAM `irisxe-apps`, read at boot). Chromium/Electron GPU processes stay on their software renderer. Each app needs a test; report app name + what breaks.
+
+### 2.8 Robustness
+- GPU recovery after hangs is weak: after a render hang some apps need a restart. Improve engine reset + context recovery.
+- Tahoe: never tested on real hardware. `IrisXeAccel` links against macOS 15's `IOAcceleratorFamily2`; if Tahoe changed class layouts it can panic at boot. Test Tahoe with a USB/EFI fallback ready.
+
+## 3. Testing rules (for everyone)
+- Builds: GitHub Actions → **IrisXe build**, run automatically for every push to `main` and every pull request (version from `Makefile`).
+- Install: `bash install-all.sh`, allow in Privacy & Security, restart.
+- Every test is a script in the package that writes a zip; attach the zip to the issue.
+- Keep an OpenCore entry without the IrisXe kexts (or a USB EFI) to roll back.
+- Boot-args are in the README; `-irisxenovideo` turns video decoding off.

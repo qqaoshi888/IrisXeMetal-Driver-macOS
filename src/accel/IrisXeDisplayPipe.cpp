@@ -87,6 +87,12 @@ IRISXE_SLOT_RET IrisXeDisplayPipe::init(IOGraphicsAccelerator2 *a, IOAccelDispla
     xeShowW = xeShowH = xeShowBpr = 0;
     xeDirect = xeFlushNs = xeFlushMaxNs = xeFlipNs = xeFlipMaxNs = xeFlipCount = xeMapNs = xeSlotMaps = 0;
     xeTimeouts = xeBackoff = xeParks = xeScanFail = 0; xeVblUS = 0; xePeriodUS = 16667;
+    xeFrameUS = 16667; xeHz = 60;
+    if (fb) {   // v0.70.32: the panel's real refresh (IrisXeFB reads it from the registers / EDID; 60 Hz if missing)
+        OSNumber *n = OSDynamicCast(OSNumber, ((IOService *)fb)->getProperty("IrisXe-FrameUS"));
+        if (n && n->unsigned32BitValue() >= 2700 && n->unsigned32BitValue() <= 43000) xeFrameUS = n->unsigned32BitValue();
+        xeHz = (1000000 + xeFrameUS / 2) / xeFrameUS;
+    }
     xeSubmitT = 0;
     xeFc = xeFcLine = 0; xeFcOK = false; xeFcSeen = xeFcStuckSince = 0; xeLineSum = xeLineMax = 0;
     xeRealVbl = xeTimerVbl = 0;
@@ -96,10 +102,10 @@ IRISXE_SLOT_RET IrisXeDisplayPipe::init(IOGraphicsAccelerator2 *a, IOAccelDispla
     // 60 Hz stand-in for the panel's vertical blank (own work loop: the timer never waits on anything)
     xeLoop = IOWorkLoop::workLoop();
     if (xeLoop) xeTimer = IOTimerEventSource::timerEventSource(this, &IrisXeDisplayPipe::vblTick);
-    if (xeTimer && xeLoop->addEventSource(xeTimer) == kIOReturnSuccess) xeTimer->setTimeoutUS(16667);
+    if (xeTimer && xeLoop->addEventSource(xeTimer) == kIOReturnSuccess) xeTimer->setTimeoutUS(xeFrameUS);
     else IOLog("IrisXeAccel: display pipe: no VBL timer\n");
     sPipe = this;
-    note(IrisXeScanMode() ? "made (direct scanout, CPU copy as fallback, 60 Hz VBL timer)" : "made (CPU copy into the framebuffer, 60 Hz VBL timer)");
+    note(IrisXeScanMode() ? "made (direct scanout, CPU copy as fallback, VBL timer at the panel refresh)" : "made (CPU copy into the framebuffer, VBL timer at the panel refresh)");
     return ok;
 }
 
@@ -176,9 +182,9 @@ void IrisXeDisplayPipe::vblTick(OSObject *owner, IOTimerEventSource *t) {
     if (!self->xeFcOK) {
         // fallback: the 60 Hz stand-in
         self->xeVblUS += self->xePeriodUS;
-        if (self->xeVblUS >= 16667) {
-            self->xeVblUS -= 16667;
-            if (self->xeVblUS > 16667) self->xeVblUS = 0;
+        if (self->xeVblUS >= self->xeFrameUS) {
+            self->xeVblUS -= self->xeFrameUS;
+            if (self->xeVblUS > self->xeFrameUS) self->xeVblUS = 0;
             self->xeTimerVbl++; vbl = true;
             IrisXeTrace('v', 0);
         }
@@ -190,7 +196,7 @@ void IrisXeDisplayPipe::vblTick(OSObject *owner, IOTimerEventSource *t) {
         // while a transaction is waiting for one (both checked inside; safe from any thread, meant for interrupts)
         self->signalVBLInterrupt(nullptr);
         // v0.56.1: once a second, publish which steps were reached (IrisXe-DisplayPipe on the accelerator)
-        if ((++self->xeTicks % 60) == 0) {
+        if ((++self->xeTicks % (self->xeHz ? self->xeHz : 60)) == 0) {
             self->note(self->xeFrames ? "showing images" : "waiting for images");
             self->timingPublish();                       // v0.59.1
         }
@@ -207,7 +213,7 @@ void IrisXeDisplayPipe::vblTick(OSObject *owner, IOTimerEventSource *t) {
     // flip waiting), 4 ms while WindowServer has VBL interrupts on, else 8 ms; fallback: the next 60 Hz tick
     bool busy = self->xePendIdx >= 0 || (self->xeLastPerform && xeNs(now - self->xeLastPerform) < 500000000ULL);
     if (self->xeFcOK || (haveFc && busy)) self->xePeriodUS = busy ? 1000 : self->xeVBL ? 4000 : 8000;
-    else self->xePeriodUS = self->xePendIdx >= 0 ? 2000 : (16667 - self->xeVblUS);
+    else self->xePeriodUS = self->xePendIdx >= 0 ? 2000 : (self->xeFrameUS > self->xeVblUS ? self->xeFrameUS - self->xeVblUS : 1000);
     if (self->xePeriodUS < 1000) self->xePeriodUS = 1000;
     t->setTimeoutUS(self->xePeriodUS);
 }
@@ -409,7 +415,8 @@ IRISXE_SLOT_RET IrisXeDisplayPipe::performTransaction(IOAccelDisplayPipeTransact
             uint64_t g = xeNs(now - xeLastPerform);
             if (g < 250000000ULL) {
                 xeMoveNs += g; xeMoveFrames++;
-                xeGap[g <= 18000000ULL ? 0 : g <= 35000000ULL ? 1 : g <= 52000000ULL ? 2 : 3]++;
+                { uint64_t f = (uint64_t)xeFrameUS * 1000ULL;   // v0.70.32: buckets in refreshes of this panel (was 60 Hz fixed)
+                  xeGap[g <= f * 108 / 100 ? 0 : g <= f * 21 / 10 ? 1 : g <= f * 31 / 10 ? 2 : 3]++; }
                 if (g > xeGapMaxNs) xeGapMaxNs = g;
             }
         }

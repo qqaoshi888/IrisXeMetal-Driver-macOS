@@ -91,6 +91,7 @@ private:
     uint32_t xeShowW, xeShowH, xeShowBpr;       // of the image on screen (for park's copy back)
     uint64_t xeDirect, xeFlushNs, xeFlushMaxNs, xeFlipNs, xeFlipMaxNs, xeFlipCount, xeMapNs, xeSlotMaps;
     uint32_t xeTimeouts, xeBackoff, xeParks, xeScanFail, xeVblUS, xePeriodUS;
+    uint32_t xeFrameUS, xeHz;              // v0.70.32: one refresh (from IrisXeFB IrisXe-FrameUS), refreshes per second
     // v0.59.1: stutter meter (IrisXe-FrameTiming): gaps between frames while the screen is moving, and how long
     // WindowServer's frame waited for its GPU work (submit -> perform)
 public:

@@ -2,11 +2,13 @@
 
 An open-source macOS driver for Intel Tiger Lake Iris Xe graphics (PCI ID `8086:9a49`) on Hackintosh laptops. It is built for macOS Sequoia and designed to stay compatible with Tahoe. Apple never made a driver for this GPU, so this one is built from Intel's public documentation and the open-source Linux driver.
 
+What is left and how to help: [ROADMAP.md](ROADMAP.md) · [CONTRIBUTING.md](CONTRIBUTING.md). Every push to `main` and every pull request is built automatically (Actions → IrisXe build).
+
 ☕ Support the project: https://buymeacoffee.com/zep245
 
 ## Progress
 
-Rough estimates, updated with each build (v0.70.30):
+Rough estimates, updated with each build (v0.70.32):
 
 ```
 Display (panel, HiDPI, EDID)       ████████████████████ 100%
@@ -20,6 +22,7 @@ Full acceleration overall          ███████████████
 ### Working
 
 - ✅ Built-in panel at its native resolution, with HiDPI modes
+- ✅ The refresh rate macOS sees is read from the timing the firmware really set (90/120/144 Hz panels included), not only from the EDID
 - ✅ Brightness keys and slider, display sleep, system sleep and wake; the brightness and the slider position are remembered after a restart
 - 🚧 Other laptop panels (issue #1): after sleep the eDP link is now retrained with the lanes and speed the firmware chose (for example 4 lanes) instead of fixed values - needs testing on those laptops
 - ✅ The GPU draws the whole desktop from boot: smooth animations, transparency and blur
@@ -29,8 +32,8 @@ Full acceleration overall          ███████████████
 
 ### In progress
 
-- ✅ Hardware H.264 video decoding on the GPU's video engine, on by default: QuickTime, Safari and other apps that use macOS's own video playback. Pictures are identical to the software decoder; a stuck frame resets only the video engine, and after 3 problems decoding switches itself off. Turn it off with the boot-arg `-irisxenovideo`.
-- 🚧 HEVC and VP9 video decoding, and less CPU use while decoding
+- ✅ Hardware H.264 video decoding on the GPU's video engine, on by default: QuickTime Player and other apps that use macOS's own video playback. Safari decodes in software: its sandbox only runs GPU drivers from Apple's protected system folder, so it cannot load ours. Pictures are identical to the software decoder; a stuck frame resets only the video engine, and after 3 problems decoding switches itself off. Turn it off with the boot-arg `-irisxenovideo`.
+- 🚧 HEVC and VP9 video decoding, and less CPU use while decoding. HEVC step 1 (v0.70.32): `sudo sysctl debug.irisxe_hevc=1` offers HEVC and records the commands for the Gen12 translator; nothing runs on the GPU yet
 - 🚧 Opening the lid does not wake the laptop (press a key or the trackpad); needs an OpenCore ACPI patch, not the GPU driver
 - 🚧 Metal for every app (today only the desktop, wallpapers and listed apps use the GPU)
 
@@ -62,7 +65,7 @@ flowchart TD
 
 You need: a Tiger Lake laptop with Iris Xe (`8086:9a49`), macOS Sequoia, and OpenCore.
 
-**1. Build.** Upload this source to your GitHub repository. Open **Actions → IrisXe build → Run workflow**, enter the version (for example `0.70.30`) and run it. Download the `IrisXe-<version>` artifact and unzip it.
+**1. Build.** Open **Actions → IrisXe build** and download the newest `IrisXe-<version>` artifact (every push to `main` is built automatically), then unzip it. In your own fork: **Run workflow** (the version comes from the `Makefile`).
 
 **2. First time only: add IrisXeCore to OpenCore.** In `EFI/OC/config.plist`, under **Kernel → Add**, add an entry:
 

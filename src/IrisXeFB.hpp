@@ -69,7 +69,9 @@ private:
     // that run e.g. 4 lanes at HBR2 stayed black after sleep. Defaults = the old fixed values.
     UInt8  fwLinkBw = 0x00, fwRateSel = 0x06, fwLanes = 2;
     bool   fwEnhanced = true, fwLinkRead = false;
+    UInt32 fwLinkKHz = 0;        // v0.70.32: the firmware's link clock (i915 port_clock, kHz: 270000 = 2.7 Gbps)
     void   readFirmwareLink();
+    bool   hardwareTiming(IODetailedTimingInformationV2 *t, char *why, size_t whyLen);   // v0.70.32
 
     // Stage C: rebuild the whole eDP path after system sleep from the boot snapshot
     OSDictionary *bootRegs = nullptr;

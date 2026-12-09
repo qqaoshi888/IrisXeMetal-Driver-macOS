@@ -6,6 +6,7 @@
 //       Clips made here: A 640x480 Main, B 1920x1080 Main, C 1920x1080 High with B-frames (what most movies use);
 //       D: the first 60 frames of [movie] (any H.264 .mp4 / .mov). Frames 0, 1, 10 and 40 of each are saved as PNG
 //       pictures (software and hardware side by side) in [dir] (default: the current folder).
+//   ./irisxe-vtdecode --hevc [movie] [dir]     v0.70.32: HEVC record step (see hevcMain)
 //   ./irisxe-vtdecode --choice [movie]         v0.70.7: which decoder does VideoToolbox pick when hardware is only
 //       ALLOWED (what QuickTime does) instead of required? Also the GPU ids: Metal devices, the display's GPU, the
 //       hardware decoder's GPU; then sessions with "prefer the display's GPU"; then AVPlayer plays [movie] for 4 s
@@ -188,17 +189,20 @@ static void compareCase(const char *label, NSString *tag, NSString *dir) {
     printf("    RESULT %s: %d frames compared, %d visibly different (first: %d), average difference Y %.1f UV %.1f, worst Y %.1f UV %.1f\n",
            label, n, bad, firstBad, n ? sumY / n : 0, n ? sumUV / n : 0, worstY, worstUV);
 }
+static BOOL gHevc;   // v0.70.32: makeClip makes HEVC (Main) clips
 static BOOL makeClip(int W, int H, BOOL high) {
     gSamples = [NSMutableArray array];
     if (gFormat) { CFRelease(gFormat); gFormat = NULL; }
     NSDictionary *enc = @{ (id)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @NO };
     VTCompressionSessionRef cs = NULL;
-    if (VTCompressionSessionCreate(NULL, W, H, kCMVideoCodecType_H264, (__bridge CFDictionaryRef)enc, NULL, NULL, encoded, NULL, &cs) != noErr)
-        return NO;
+    OSStatus cst = VTCompressionSessionCreate(NULL, W, H, gHevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
+                                              (__bridge CFDictionaryRef)enc, NULL, NULL, encoded, NULL, &cs);
+    if (cst != noErr) { if (gHevc) printf("    the software HEVC encoder refused (%d)\n", (int)cst); return NO; }
     VTSessionSetProperty(cs, kVTCompressionPropertyKey_RealTime, kCFBooleanFalse);
-    VTSessionSetProperty(cs, kVTCompressionPropertyKey_ProfileLevel, high ? kVTProfileLevel_H264_High_AutoLevel : kVTProfileLevel_H264_Main_AutoLevel);
+    if (gHevc) VTSessionSetProperty(cs, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel);
+    else VTSessionSetProperty(cs, kVTCompressionPropertyKey_ProfileLevel, high ? kVTProfileLevel_H264_High_AutoLevel : kVTProfileLevel_H264_Main_AutoLevel);
     VTSessionSetProperty(cs, kVTCompressionPropertyKey_AllowFrameReordering, high ? kCFBooleanTrue : kCFBooleanFalse);
-    if (high) VTSessionSetProperty(cs, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CABAC);
+    if (high && !gHevc) VTSessionSetProperty(cs, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CABAC);
     VTSessionSetProperty(cs, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFTypeRef)@30);
     for (int i = 0; i < 60; i++) {
         CVPixelBufferRef pb = NULL;
@@ -255,6 +259,38 @@ static int compareMain(int argc, char **argv) {
     if (makeClip(1920, 1080, YES)) compareCase("C 1920x1080 High + B-frames", @"C-1080-high", dir);
     else printf("== C: the software encoder made no High-profile clip\n");
     if (movie && loadMovie(movie)) compareCase("D movie", @"D-movie", dir);
+    fflush(stdout);
+    _exit(0);
+}
+
+// ---------------------------------------------------------------- v0.70.32: --hevc [movie] [dir]
+// HEVC step 1 (record only, sudo sysctl debug.irisxe_hevc=1): is a hardware HEVC decoder offered now, and decode
+// HEVC clips made here (640x480 Main, 1920x1080 Main + B-frames) and the first 60 frames of [movie] if it is HEVC.
+// Our driver records Apple's HEVC commands and does NOT run them, so the hardware pictures are expected to be wrong
+// or missing in this step - the record is the point.
+static int hevcMain(int argc, char **argv) {
+    NSString *movie = argc > 2 && argv[2][0] ? @(argv[2]) : nil, *dir = argc > 3 ? @(argv[3]) : @".";
+    gPics[0] = [NSMutableDictionary dictionary]; gPics[1] = [NSMutableDictionary dictionary];
+    printf("irisxe-vtdecode --hevc: VTIsHardwareDecodeSupported(HEVC) = %d\n", VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC));
+    CFArrayRef list = NULL;
+    if (VTCopyVideoDecoderList(NULL, &list) == noErr && list) {
+        for (NSDictionary *d in (__bridge NSArray *)list) {
+            if ([d[(id)kVTVideoDecoderList_CodecType] unsignedIntValue] != 'hvc1') continue;
+            printf("    HEVC decoder: %s (%s)%s\n", [d[(id)kVTVideoDecoderList_DisplayName] description].UTF8String,
+                   [d[(id)kVTVideoDecoderList_DecoderID] description].UTF8String,
+                   [d[(id)kVTVideoDecoderList_IsHardwareAccelerated] boolValue] ? " HARDWARE" : "");
+        }
+        CFRelease(list);
+    }
+    gHevc = YES;
+    if (makeClip(640, 480, NO)) compareCase("H1 HEVC 640x480 Main", @"H1-hevc-640", dir);
+    if (makeClip(1920, 1080, YES)) compareCase("H2 HEVC 1920x1080 Main + B-frames", @"H2-hevc-1080", dir);
+    gHevc = NO;
+    if (movie && loadMovie(movie)) {
+        if (CMFormatDescriptionGetMediaSubType(gFormat) == 'hvc1' || CMFormatDescriptionGetMediaSubType(gFormat) == 'hev1')
+            compareCase("H3 HEVC movie", @"H3-hevc-movie", dir);
+        else printf("== H3: the movie is not HEVC - skipped\n");
+    }
     fflush(stdout);
     _exit(0);
 }
@@ -435,6 +471,7 @@ int main(int argc, char **argv) {
         if (argc > 1 && !strcmp(argv[1], "--compare")) return compareMain(argc, argv);
         if (argc > 1 && !strcmp(argv[1], "--choice")) return choiceMain(argc, argv);
         if (argc > 1 && !strcmp(argv[1], "--paths")) return pathsMain(argc, argv);    // v0.70.28
+        if (argc > 1 && !strcmp(argv[1], "--hevc")) return hevcMain(argc, argv);      // v0.70.32
         int limit = argc > 1 ? atoi(argv[1]) : 20;
         if (limit < 3) limit = 3;
         printf("irisxe-vtdecode: VTIsHardwareDecodeSupported(H.264) = %d, (HEVC) = %d\n",
