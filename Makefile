@@ -3,7 +3,7 @@
 #   IrisXeFB.kext   - display (IOGraphicsFamily)           -> installed in /Library/Extensions
 #   IrisXeAccel.kext - Metal accelerator (IOAcceleratorFamily2), milestone 1 -> /Library/Extensions
 #   IrisXeAGDC.kext  - AppleGraphicsDeviceControl for WindowServer (v0.52.0), idle until sysctl -> /Library/Extensions
-VERSION ?= 0.70.33
+VERSION ?= 0.70.34
 SDK     ?= $(shell xcrun --sdk macosx --show-sdk-path)
 KERNHDR := $(SDK)/System/Library/Frameworks/Kernel.framework/Headers
 CLANGINC := $(shell xcrun clang -print-resource-dir)/include
@@ -68,12 +68,12 @@ endif
 $(BUILD)/xe_compile.o: src/compiler/xe_compile.cpp src/compiler/*.h | $(BUILD)
 	xcrun clang++ -arch x86_64 -mmacosx-version-min=13.0 -std=c++17 -O2 -Wall -fvisibility=hidden $(LLVM_INC) -c $< -o $@
 
-$(MTL): src/metal/IrisXeMTLDriver.m src/metal/IrisXeMTLTexture.inc src/metal/IrisXeMTLRender.inc src/IrisXeDrawABI.h src/compiler/xe_compile.h src/metal/Info-MTL.plist src/metal/IrisXeBuiltins.metal $(MTL_COMPILER) | $(BUILD)
+$(MTL): src/metal/IrisXeMTLDriver.m src/metal/IrisXeMTLTahoe.m src/metal/IrisXeMTLTexture.inc src/metal/IrisXeMTLRender.inc src/IrisXeDrawABI.h src/compiler/xe_compile.h src/metal/Info-MTL.plist src/metal/IrisXeBuiltins.metal $(MTL_COMPILER) | $(BUILD)
 	mkdir -p $@/Contents/MacOS $@/Contents/Resources
 	# v0.37.0: the driver's own shaders (generateMipmaps), compiled by our compiler at run time
 	xcrun -sdk macosx metal -c src/metal/IrisXeBuiltins.metal -o $(BUILD)/irisxe-builtins.air
 	xcrun -sdk macosx metallib $(BUILD)/irisxe-builtins.air -o $@/Contents/Resources/irisxe-builtins.metallib
-	xcrun clang $(OBJCFLAGS) -bundle -framework Foundation -framework Metal -framework IOSurface src/metal/IrisXeMTLDriver.m -o $@/Contents/MacOS/IrisXeMTLDriver
+	xcrun clang $(OBJCFLAGS) -bundle -framework Foundation -framework Metal -framework IOSurface src/metal/IrisXeMTLDriver.m src/metal/IrisXeMTLTahoe.m -o $@/Contents/MacOS/IrisXeMTLDriver
 ifneq ($(LLVM_OK),)
 	mkdir -p $@/Contents/Frameworks
 	xcrun clang++ -arch x86_64 -mmacosx-version-min=13.0 -dynamiclib $(MTL_COMPILER) $(LLVM_LIBS) \
