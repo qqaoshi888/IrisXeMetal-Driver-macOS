@@ -1445,12 +1445,24 @@ public:
             return regVal((uint8_t)(d + comp), UD);
         }
         if (name.rfind("air.read_texture", 0) == 0) {
+            // v0.70.32: macOS 26 (AIR v28) reads have a sampler and a texel offset too (issue #8, Tahoe WindowServer):
+            //   (tex, sampler = air.get_read_sampler(), coord, [slice,] offset, lod, access). A read does not filter,
+            //   so the sampler is ignored; only a zero offset is supported. Old form: (tex, coord, [slice,] lod, access).
+            unsigned sh = 0;
+            if (LLVMGetTypeKind(LLVMTypeOf(LLVMGetOperand(I, 1))) == LLVMPointerTypeKind) {
+                unsigned want = arr ? 7 : 6;
+                if ((unsigned)LLVMGetNumArgOperands(I) != want)
+                    fail("%s: macOS 26 form with %u arguments (expected %u)", name.c_str(), (unsigned)LLVMGetNumArgOperands(I), want);
+                LLVMValueRef o = LLVMGetOperand(I, arr ? 4 : 3);
+                if (!(LLVMIsAConstantAggregateZero(o) || LLVMIsNull(o))) fail("%s: texel offsets are not supported yet", name.c_str());
+                sh = 2;                                        // sampler before, offset after the coordinates
+            }
             // access 3 = read_write: typed read (sees this kernel's writes); otherwise the sampler's ld
-            LLVMValueRef acc = LLVMGetOperand(I, arr ? 4 : 3);
+            LLVMValueRef acc = LLVMGetOperand(I, (arr ? 4 : 3) + sh);
             bool rw = LLVMIsAConstantInt(acc) && LLVMConstIntGetZExtValue(acc) == 3;
-            LLVMValueRef lod = LLVMGetOperand(I, arr ? 3 : 2);
+            LLVMValueRef lod = LLVMGetOperand(I, (arr ? 3 : 2) + sh);
             if (!ms && (!LLVMIsAConstantInt(lod) || LLVMConstIntGetZExtValue(lod) != 0)) fail("%s: only mip level 0 is supported yet", name.c_str());
-            std::vector<Val> c = coords(1, D);
+            std::vector<Val> c = coords(sh ? 2 : 1, D);
             uint8_t p = payload(c, D);
             uint8_t d = newRegs(4);
             if (rw) sendNow(SFID_HDC1, descTyped(false, (unsigned)c.size(), bti), 0, d, p, -1);
@@ -1560,6 +1572,7 @@ public:
             return Val();
         }
         if (name.rfind("air.atomic.", 0) == 0) return atomicCall(I, name);
+        if (name == "air.get_read_sampler") return immU(0);   // v0.70.32: macOS 26, only fed to air.read_texture (ignored there)
         if (name.find("_texture_") != std::string::npos) return textureCall(I, name);
         if (name.find("_depth_2d") != std::string::npos) return depthCall(I, name);
         // base name: air.[fast_]<op>.<type>  or  llvm.<op>.<type>

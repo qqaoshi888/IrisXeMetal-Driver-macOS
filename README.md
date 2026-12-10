@@ -118,7 +118,7 @@ Useful extras:
 | Boot-arg | Effect |
 |---|---|
 | `-irisxecopy` | GPU desktop: copy each frame with the CPU instead of showing it directly |
-| `-irisxelowva` | Programs get 512 MB of GPU addresses instead of 3.5 GB |
+| `-irisxelowva` | Programs get 512 MB of GPU addresses instead of 3.5 GB (automatic on macOS 26 Tahoe since v0.70.32: the high range maps nothing there, issue #8) |
 | `-irisxenobatch` | One draw per GPU job |
 | `-irisxeasync` | Asynchronous command buffers on |
 | `-irisxeflush` | Smart flushing between draws on |

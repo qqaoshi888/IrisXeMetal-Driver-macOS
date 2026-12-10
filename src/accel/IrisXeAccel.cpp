@@ -628,7 +628,9 @@ OSObject *IrisXeAccelerator::makeTask(const char *who) {
     // v0.58.7: GPU VA 1 GB .. 4 GB - 64 KB (3 GB) when IrisXeCore can map it (ABI 9); was 4 KB .. 512 MB, and
     // WindowServer ran out of addresses: newBuffer(14.7 MB) failed, then it aborted (window capture).
     // -irisxelowva: the old range.
-    bool hi = !PE_parse_boot_argn("-irisxelowva", nullptr, 0) && coreABI() >= 9;
+    // v0.70.32: macOS 26 Tahoe (Darwin 25+) maps nothing in the high range (issue #8: "pages mapped 0 (failed 29160)",
+    // fine with -irisxelowva), so Tahoe gets the low range by itself until the high range is fixed there.
+    bool hi = !PE_parse_boot_argn("-irisxelowva", nullptr, 0) && coreABI() >= 9 && version_major < 25;
     IORangeAllocator *ra = IORangeAllocator::withRange(hi ? IRISXE_HI_END - 1 : kGPUVASize - 1, 0x1000, 0x1000, 0);
     if (!ra) { note(who, false); return nullptr; }
     if (hi) ra->allocateRange(0, IRISXE_HI_VA);    // below 1 GB: IrisXeCore's own pages (draw state, screen)

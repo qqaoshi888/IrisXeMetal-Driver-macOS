@@ -7,7 +7,7 @@ Last updated: 9 December 2026. Hardware: Intel Tiger Lake Iris Xe (`8086:9a49`).
 | Version | Where | State |
 |---|---|---|
 | 0.70.30 | `main` before 0.70.32 | Last build tested on hardware |
-| 0.70.32 | newest | QuickTime Player on the built-in GPU list, refresh rate read from the hardware, HEVC step 1 (record only, opt-in), CI on every push / pull request, these docs. Built by CI, **not yet tested on hardware** |
+| 0.70.32 | newest | QuickTime Player on the built-in GPU list, refresh rate read from the hardware, HEVC step 1 (record only, opt-in), Tahoe fixes from issue #8 (low GPU addresses, macOS 26 texture reads), CI on every push / pull request, these docs. **Not yet tested on hardware** |
 
 **Works:** built-in panel at native resolution with HiDPI, brightness, sleep/wake (eDP link retrained with the firmware's own rate and lanes, any panel), Metal for WindowServer and most apps, live wallpapers, hardware H.264 decoding (identical pictures to the software decoder, safe recovery from hangs).
 
@@ -74,7 +74,11 @@ Apps run on our Metal device only when listed (built-in list, `/Library/Preferen
 
 ### 2.8 Robustness
 - GPU recovery after hangs is weak: after a render hang some apps need a restart. Improve engine reset + context recovery.
-- Tahoe: never tested on real hardware. `IrisXeAccel` links against macOS 15's `IOAcceleratorFamily2`; if Tahoe changed class layouts it can panic at boot. Test Tahoe with a USB/EFI fallback ready.
+- Tahoe (issue #8, Xiaomi TM2131, macOS 26.7.1, 0.70.30): boots, framebuffer and HiDPI work, no acceleration. Found so far:
+  1. GPU memory mapping fails in the high address range ("pages mapped 0"); `-irisxelowva` fixes it. 0.70.32 uses the low range on Tahoe by itself. Real fix: find what Tahoe changed for the high range (512 MB may be too small for WindowServer on big screens).
+  2. Tahoe's shaders are AIR v28: `air.read_texture_*` gets a sampler (`air.get_read_sampler()`) and a texel offset. 0.70.32's compiler handles it (checked offline: same machine code as the old form). Expect more new AIR forms; each failing shader is saved in `/var/tmp/irisxe-fail/` and can be compiled offline with `tools/xec/xec_test`.
+  3. `-irisxeaccelreg` + `-irisxelowva` gave a black screen at login on Tahoe: not investigated yet.
+  `IrisXeAccel` links against macOS 15's `IOAcceleratorFamily2`; Tahoe has worked so far, but keep a USB/EFI fallback.
 
 ## 3. Testing rules (for everyone)
 - Builds: GitHub Actions → **IrisXe build**, run automatically for every push to `main` and every pull request (version from `Makefile`).
