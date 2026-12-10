@@ -7,7 +7,7 @@ Last updated: 10 December 2026. Hardware: Intel Tiger Lake Iris Xe (`8086:9a49`)
 | Version | Where | State |
 |---|---|---|
 | 0.70.30 | `main` before 0.70.32 | Last build tested on hardware |
-| 0.70.32 | newest | QuickTime Player on the built-in GPU list, refresh rate read from the hardware, HEVC step 1 (record only, opt-in), Tahoe fixes from issue #8 (low GPU addresses, macOS 26 texture reads), CI on every push / pull request, these docs. **Not yet tested on hardware** |
+| 0.70.32 | newest | QuickTime Player on the built-in GPU list, refresh rate read from the hardware, HEVC step 1 (record only, opt-in), Tahoe fixes from issue #8 (low GPU addresses, macOS 26 texture reads), these docs. **Not yet tested on hardware** |
 
 **Works:** built-in panel at native resolution with HiDPI, brightness, sleep/wake (eDP link retrained with the firmware's own rate and lanes, any panel), Metal for WindowServer and most apps, live wallpapers, hardware H.264 decoding (identical pictures to the software decoder, safe recovery from hangs).
 
@@ -80,8 +80,13 @@ Apps run on our Metal device only when listed (built-in list, `/Library/Preferen
   3. `-irisxeaccelreg` + `-irisxelowva` gave a black screen at login on Tahoe: not investigated yet.
   4. 0.70.32 on Tahoe (10 Dec): memory mapping fixed (29160 pages, 0 failed), no shader crash, but still no acceleration:
      `irisxe-metaltest --list` says "Metal knows 0", GPUWrangler shows `accel 0x0` for our GPU, display pipe frames 0.
-     Open: first check the tester's boot-args (`-irisxemetal` is what gives Metal our plugin), the accelerator's
-     registry properties and the Metal plugin load log.
+     Cause: on Tahoe the accelerator stays `!registered, !matched` (all four boot-args set). With `-irisxeaccelreg`
+     a second tester (i5-11300H, 3456×2160) got the GPU desktop at 34–42 fps, but WindowServer aborted every ~25 s:
+     CoreAnimation could not get the compute pipeline `compute_average_luma` (Liquid Glass backdrop luma); our
+     compiler never saw it. The software cursor was invisible (`-irisxehwcursor` fixes it).
+  5. 0.70.33: Tahoe registers the accelerator by itself (`-irisxenotahoereg` turns it off); the device also answers
+     the async compute-pipeline calls with reflection, and the log lists every pipeline maker of Apple's base class we
+     don't replace ("IrisXeMTL: not replaced: ...") to find the one CoreAnimation uses if the abort stays.
   `IrisXeAccel` links against macOS 15's `IOAcceleratorFamily2`; Tahoe has worked so far, but keep a USB/EFI fallback.
 
 ### 2.9 OLED panels (Samsung ATNA56XG04-0, 3456×2160, issue #1)
@@ -89,11 +94,13 @@ Apps run on our Metal device only when listed (built-in list, `/Library/Preferen
 - Brightness: OLED panels have no PWM backlight; brightness goes over the eDP AUX channel (DPCD 0x700 caps, 0x720
   backlight mode / enable, 0x722–0x723 brightness; i915 `intel_dp_aux_backlight.c`). Not supported yet ("IrisXe-Backlight
   not available", slider greyed out).
-- Display sleep: after idle display sleep the OLED stayed black (system responsive, reboot needed). Waiting for the
-  IrisXeFB log of that moment. Workaround: `sudo pmset -a displaysleep 0`.
+- Display sleep: after idle display sleep the OLED stayed black (system responsive, reboot needed). The log of that
+  moment has no IrisXeFB lines: display sleep was not logged. On display sleep the driver turns the PWM backlight off
+  and puts the panel in D3 (DPCD 0x600); on wake D0 + link retrain + backlight. 0.70.33 logs each step. Test:
+  `-irisxenostageb` (panel stays in D0) tells whether D3/retrain is the cause. Workaround: `sudo pmset -a displaysleep 0`.
 
 ## 3. Testing rules (for everyone)
-- Builds: GitHub Actions → **IrisXe build**, run automatically for every push to `main` and every pull request (version from `Makefile`).
+- Builds: GitHub Actions → **IrisXe build**, started by hand by the maintainer when a version is ready (version from `Makefile`).
 - Install: `bash install-all.sh`, allow in Privacy & Security, restart.
 - Every test is a script in the package that writes a zip; attach the zip to the issue.
 - Keep an OpenCore entry without the IrisXe kexts (or a USB EFI) to roll back.

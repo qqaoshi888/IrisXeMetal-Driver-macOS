@@ -953,8 +953,9 @@ void IrisXeFB::setDisplayPower(UInt32 state) {
         // On wake we must wake it and retrain the eDP link.
         if (!PE_parse_boot_argn("-irisxenostageb", nullptr, 0)) {
             UInt8 d3 = 0x02;
-            auxNativeWrite(0x600, &d3, 1);
-        }
+            bool w = auxNativeWrite(0x600, &d3, 1) > 0;
+            LOG("display power %u -> %u: backlight off, panel D3 (DPCD 0x600 write %s)", powerState, state, w ? "ok" : "FAILED");
+        } else LOG("display power -> %u: backlight off (-irisxenostageb: panel stays on)", state);
     } else if (wantOn && !isOn) {
         bool restored = false;
         if (powerState == 0 || sawSystemSleep) {
@@ -964,18 +965,23 @@ void IrisXeFB::setDisplayPower(UInt32 state) {
                 char rep[160];
                 restoreDisplay(rep, sizeof(rep));
                 setProperty("IrisXe-Restore", rep);
+                LOG("display power %u -> 2 after system sleep: display rebuilt: %s", powerState, rep);
                 restored = true;
             }
         }
         if (!restored && !PE_parse_boot_argn("-irisxenostageb", nullptr, 0)) {
             // wake the panel receiver (D0) and retrain the eDP link
             UInt8 d0 = 0x01;
-            auxNativeWrite(0x600, &d0, 1);
+            bool w = auxNativeWrite(0x600, &d0, 1) > 0;
             IODelay(1000);
             char rep1[96] = "-";
             bool ok = retrainFull(rep1, sizeof(rep1));
+            bool first = ok;
             if (!ok) { IODelay(2000); ok = retrainFull(rep1, sizeof(rep1)); }   // one retry
             if (!ok) setProperty("IrisXe-LinkTrainFailed", rep1);
+            // v0.70.33: logged (issue #1: an OLED stayed black after display sleep, and nothing here was logged)
+            LOG("display power %u -> 2: panel D0 (DPCD 0x600 write %s), link retrain %s%s: %s", powerState, w ? "ok" : "FAILED",
+                ok ? "ok" : "FAILED", ok && !first ? " (second try)" : "", rep1);
         }
         wakeCursor = true;      // re-arm the cursor plane once powerState is 2
 

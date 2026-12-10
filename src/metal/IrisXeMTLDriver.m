@@ -497,6 +497,22 @@ static void xe_newCPSWithFunctionHandler(id self, SEL _cmd, id fn, void (^handle
     if (handler) handler(p, e);
     [p release];
 }
+// v0.70.33: the async forms with reflection (macOS 26 Tahoe's CoreAnimation: WindowServer aborted in
+// get_compute_pipeline for compute_average_luma without ever reaching our compiler, issue #8). Apple's base class
+// answers these with its own compiler path, which has no Gen12 backend.
+static void xe_newCPSWithFunctionOptsHandler(id self, SEL _cmd, id fn, NSUInteger opts, void (^handler)(id, id, NSError *)) {
+    NSError *e = nil;
+    id p = compileFunction(self, fn, &e);
+    if (handler) handler(p, nil, e);
+    [p release];
+}
+static void xe_newCPSWithDescriptorOptsHandler(id self, SEL _cmd, id desc, NSUInteger opts, void (^handler)(id, id, NSError *)) {
+    NSError *e = nil;
+    id fn = desc ? ((id (*)(id, SEL))objc_msgSend)(desc, sel_registerName("computeFunction")) : nil;
+    id p = compileFunction(self, fn, &e);
+    if (handler) handler(p, nil, e);
+    [p release];
+}
 static NSString *xe_lastCompileLog(id self, SEL _cmd) { return gLastCompileLog; }
 
 static void xe_pipeDealloc(id self, SEL _cmd) {
@@ -1208,6 +1224,23 @@ static void xe_register(void) {
     add(c, "newComputePipelineStateWithFunction:options:reflection:error:", (IMP)xe_newCPSWithFunctionOpts, "@48@0:8@16Q24^@32^@40");
     add(c, "newComputePipelineStateWithDescriptor:options:reflection:error:", (IMP)xe_newCPSWithDescriptor, "@48@0:8@16Q24^@32^@40");
     add(c, "newComputePipelineStateWithFunction:completionHandler:", (IMP)xe_newCPSWithFunctionHandler, "v32@0:8@16@?24");
+    add(c, "newComputePipelineStateWithFunction:options:completionHandler:", (IMP)xe_newCPSWithFunctionOptsHandler, "v40@0:8@16Q24@?32");
+    add(c, "newComputePipelineStateWithDescriptor:options:completionHandler:", (IMP)xe_newCPSWithDescriptorOptsHandler, "v40@0:8@16Q24@?32");
+    {   // v0.70.33: log the pipeline makers of Apple's base class that we do NOT replace (a new macOS may call one of them:
+        // then Apple's own path runs and fails without our compiler ever seeing the shader)
+        for (Class k = gSuper; k && k != [NSObject class]; k = class_getSuperclass(k)) {
+            unsigned n = 0;
+            Method *ms = class_copyMethodList(k, &n);
+            for (unsigned i = 0; i < n; i++) {
+                const char *s = sel_getName(method_getName(ms[i]));
+                if (strncmp(s, "new", 3) || !strstr(s, "PipelineState")) continue;
+                Method own = class_getInstanceMethod(c, method_getName(ms[i]));
+                if (own && method_getImplementation(own) != method_getImplementation(ms[i])) continue;
+                os_log(gLog, "IrisXeMTL: not replaced: -[%{public}s %{public}s]", class_getName(k), s);
+            }
+            free(ms);
+        }
+    }
     add(c, "irisxeLastCompileLog", (IMP)xe_lastCompileLog, "@16@0:8");
     Class qsup = objc_getClass("MTLIOAccelCommandQueue"), csup = objc_getClass("MTLIOAccelCommandBuffer");
     gQueueClass = qsup ? objc_allocateClassPair(qsup, "IrisXeMTLCommandQueue", 0) : Nil;

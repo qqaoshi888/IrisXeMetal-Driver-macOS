@@ -7,6 +7,7 @@
 // Every callback records itself in the property IrisXe-AccelStart (on us and on
 // the PCI device, so it survives even if start fails), so one ioreg line tells
 // how far Apple's start got.
+#include <libkern/version.h>   // v0.70.33: version_major (Tahoe = 25) used in start()
 #include "IrisXeAccel.hpp"
 #include "IrisXeVideo.hpp"                    // v0.68.0
 static IrisXeAccelerator *sVcsAccel;                 // v0.67.0: debug.irisxe_vcstest
@@ -146,6 +147,12 @@ bool IrisXeAccelerator::start(IOService *provider) {
     if (PE_parse_boot_argn("-irisxeaccelreg", nullptr, 0)) {
         registerService();
         note("registered", true);
+    } else if (version_major >= 25 && !PE_parse_boot_argn("-irisxenotahoereg", nullptr, 0)) {
+        // v0.70.33: on Sequoia Apple's family publishes the accelerator by itself; on macOS 26 Tahoe it stays
+        // "!registered, !matched" (issue #8: GPUWrangler accel 0x0, Metal knows 0 devices, CPU desktop). Tahoe testers
+        // with -irisxeaccelreg got the GPU desktop, so Tahoe registers it by default. -irisxenotahoereg: old behaviour.
+        registerService();
+        note("registered (Tahoe)", true);
     }
     // v0.40.0: tell WindowServer that the display (IrisXeFB) is driven by this accelerator, so that
     // MTLCreateSystemDefaultDevice (the main display's GPU) returns our device. Experimental: WindowServer

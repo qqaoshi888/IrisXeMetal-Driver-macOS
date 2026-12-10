@@ -1,10 +1,7 @@
 name: IrisXe build
 
 on:
-  # every push to main and every pull request is built, so testers always find a fresh artifact
-  push:
-    branches: [main]
-  pull_request:
+  # started by hand only: Actions -> IrisXe build -> Run workflow
   workflow_dispatch:
     inputs:
       version:

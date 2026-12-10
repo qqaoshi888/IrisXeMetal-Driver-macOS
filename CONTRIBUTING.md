@@ -14,7 +14,7 @@ Wanted most: panels other than 2560×1600 60 Hz (high refresh, OLED, 4K), HDMI/U
 - Read `ROADMAP.md` first; pick an item or say in an issue what you'd like to work on.
 - One risky change per pull request, behind a boot-arg or sysctl until it's tested.
 - Version numbers: `Makefile` (`VERSION ?=`) and the README only; CI reads the version from the Makefile.
-- Every pull request is built by CI; a build that fails is not merged.
+- Builds are started by hand: the maintainer builds a pull request before merging it; a build that fails is not merged.
 - Never commit personal files (`config.plist`, serial numbers, logs with private data).
 
 ## Using Claude (or another AI assistant)

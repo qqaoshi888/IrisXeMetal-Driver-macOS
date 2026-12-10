@@ -2,13 +2,13 @@
 
 An open-source macOS driver for Intel Tiger Lake Iris Xe graphics (PCI ID `8086:9a49`) on Hackintosh laptops. It is built for macOS Sequoia and designed to stay compatible with Tahoe. Apple never made a driver for this GPU, so this one is built from Intel's public documentation and the open-source Linux driver.
 
-What is left and how to help: [ROADMAP.md](ROADMAP.md) · [CONTRIBUTING.md](CONTRIBUTING.md). Every push to `main` and every pull request is built automatically (Actions → IrisXe build).
+What is left and how to help: [ROADMAP.md](ROADMAP.md) · [CONTRIBUTING.md](CONTRIBUTING.md). Builds are started by hand by the maintainer (Actions → IrisXe build).
 
 ☕ Support the project: https://buymeacoffee.com/zep245
 
 ## Progress
 
-Rough estimates, updated with each build (v0.70.32):
+Rough estimates, updated with each build (v0.70.33):
 
 ```
 Display (panel, HiDPI, EDID)       ████████████████████ 100%
@@ -65,7 +65,7 @@ flowchart TD
 
 You need: a Tiger Lake laptop with Iris Xe (`8086:9a49`), macOS Sequoia, and OpenCore.
 
-**1. Build.** Open **Actions → IrisXe build** and download the newest `IrisXe-<version>` artifact (every push to `main` is built automatically), then unzip it. In your own fork: **Run workflow** (the version comes from the `Makefile`).
+**1. Build.** Open **Actions → IrisXe build** and download the newest `IrisXe-<version>` artifact (builds are started by hand when a version is ready), then unzip it. In your own fork: **Run workflow** (the version comes from the `Makefile`).
 
 **2. First time only: add IrisXeCore to OpenCore.** In `EFI/OC/config.plist`, under **Kernel → Add**, add an entry:
 
@@ -119,6 +119,7 @@ Useful extras:
 |---|---|
 | `-irisxecopy` | GPU desktop: copy each frame with the CPU instead of showing it directly |
 | `-irisxelowva` | Programs get 512 MB of GPU addresses instead of 3.5 GB (automatic on macOS 26 Tahoe since v0.70.32: the high range maps nothing there, issue #8) |
+| `-irisxenotahoereg` | macOS 26 Tahoe: don't publish the accelerator by itself (since v0.70.33 it is, as `-irisxeaccelreg` does; without it Metal sees no GPU on Tahoe) |
 | `-irisxenobatch` | One draw per GPU job |
 | `-irisxeasync` | Asynchronous command buffers on |
 | `-irisxeflush` | Smart flushing between draws on |
