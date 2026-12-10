@@ -8,7 +8,9 @@
 #   any other Homebrew dylib: its static .a if there is one, else dropped (warned).
 LC="$1"
 ZSTD_A="$(brew --prefix zstd 2>/dev/null)/lib/libzstd.a"
-for t in $("$LC" --link-static --system-libs); do
+# v0.70.33: ask only for the components we link (a minimal LLVM build has only these; without the list llvm-config
+# checks every LLVM library and fails with "missing: ...")
+for t in $("$LC" --link-static --system-libs bitreader core transformutils); do
   case "$t" in
     *z3*) echo "llvm-syslibs: dropping $t" >&2 ;;
     -lzstd|*libzstd*) [ -f "$ZSTD_A" ] && echo -n "$ZSTD_A " || echo "llvm-syslibs: no static zstd" >&2 ;;
