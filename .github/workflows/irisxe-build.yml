@@ -32,16 +32,55 @@ jobs:
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-path
 
-      - name: Install LLVM (bitcode reader for our shader compiler, linked in statically)
+      # Homebrew builds no Intel packages since September 2026, so `brew install llvm` compiled all of LLVM (hours).
+      # We need only LLVM's bitcode reader, IR and TransformUtils libraries: built here once (about 20-30 minutes,
+      # no zlib/zstd/libxml2, so nothing outside macOS is needed), then kept in the Actions cache and reused.
+      - name: Restore our small LLVM from the cache
+        id: llvmcache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/llvm-min
+          key: llvm-min-20.1.8-x86_64-macos13-rtti-v2
+
+      - name: Build our small LLVM (first time only)
+        if: steps.llvmcache.outputs.cache-hit != 'true'
         run: |
-          brew install llvm zstd
-          LC="$(brew --prefix llvm)/bin/llvm-config"
+          mkdir -p ~/llvm-min && cd ~/llvm-min
+          curl -fsSL -o llvm.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/llvm-project-20.1.8.src.tar.xz
+          tar xf llvm.tar.xz && rm llvm.tar.xz
+          mv llvm-project-20.1.8.src src
+          cmake -S src/llvm -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DLLVM_TARGETS_TO_BUILD=X86 -DLLVM_ENABLE_RTTI=ON -DLLVM_ENABLE_EH=ON -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF \
+            -DLLVM_ENABLE_LIBEDIT=OFF -DLLVM_ENABLE_BINDINGS=OFF -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_DOCS=OFF
+          cmake --build build -j "$(sysctl -n hw.ncpu)" --target llvm-config LLVMBitReader LLVMCore LLVMTransformUtils
+          # llvm-config in a build tree reports src/llvm/include only: put the generated headers (llvm/Config/...) there too
+          cp -R build/include/. src/llvm/include/
+          # keep only what linking needs (headers in src, static libraries + llvm-config in build)
+          find build -name '*.o' -delete
+          rm -rf src/clang src/lldb src/mlir src/flang src/libcxx src/libcxxabi src/openmp src/polly src/compiler-rt \
+                 src/lld src/bolt src/clang-tools-extra src/llvm/test src/llvm/unittests src/llvm/docs
+          du -sh ~/llvm-min
+
+      - name: Save our small LLVM in the cache (right away, even if the driver build fails later)
+        if: steps.llvmcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/llvm-min
+          key: llvm-min-20.1.8-x86_64-macos13-rtti-v2
+
+      - name: Check our small LLVM
+        run: |
+          LC=~/llvm-min/build/bin/llvm-config
           "$LC" --version
+          "$LC" --includedir
           "$LC" --link-static --libs bitreader core transformutils
-          "$LC" --link-static --system-libs
+          "$LC" --link-static --system-libs bitreader core transformutils
+          echo "LLVM_CONFIG=$LC" >> "$GITHUB_ENV"
 
       - name: Build kexts, Metal driver and tools
-        run: make VERSION="${{ steps.ver.outputs.v }}"
+        run: make VERSION="${{ steps.ver.outputs.v }}" LLVM_CONFIG="$LLVM_CONFIG"
 
       - name: Check binaries
         run: |
