@@ -1,6 +1,6 @@
 # IrisXe driver: status and plan
 
-Last updated: 9 December 2026. Hardware: Intel Tiger Lake Iris Xe (`8086:9a49`). Tested on macOS Sequoia 15.8.1 (Xiaomi laptop, 2560×1600 60 Hz eDP panel).
+Last updated: 10 December 2026. Hardware: Intel Tiger Lake Iris Xe (`8086:9a49`). Tested on macOS Sequoia 15.8.1 (Xiaomi laptop, 2560×1600 60 Hz eDP panel).
 
 ## 1. Where things stand
 
@@ -78,7 +78,19 @@ Apps run on our Metal device only when listed (built-in list, `/Library/Preferen
   1. GPU memory mapping fails in the high address range ("pages mapped 0"); `-irisxelowva` fixes it. 0.70.32 uses the low range on Tahoe by itself. Real fix: find what Tahoe changed for the high range (512 MB may be too small for WindowServer on big screens).
   2. Tahoe's shaders are AIR v28: `air.read_texture_*` gets a sampler (`air.get_read_sampler()`) and a texel offset. 0.70.32's compiler handles it (checked offline: same machine code as the old form). Expect more new AIR forms; each failing shader is saved in `/var/tmp/irisxe-fail/` and can be compiled offline with `tools/xec/xec_test`.
   3. `-irisxeaccelreg` + `-irisxelowva` gave a black screen at login on Tahoe: not investigated yet.
+  4. 0.70.32 on Tahoe (10 Dec): memory mapping fixed (29160 pages, 0 failed), no shader crash, but still no acceleration:
+     `irisxe-metaltest --list` says "Metal knows 0", GPUWrangler shows `accel 0x0` for our GPU, display pipe frames 0.
+     Open: first check the tester's boot-args (`-irisxemetal` is what gives Metal our plugin), the accelerator's
+     registry properties and the Metal plugin load log.
   `IrisXeAccel` links against macOS 15's `IOAcceleratorFamily2`; Tahoe has worked so far, but keep a USB/EFI fallback.
+
+### 2.9 OLED panels (Samsung ATNA56XG04-0, 3456×2160, issue #1)
+- Works: boot, native resolution + HiDPI, the firmware's link recognised (rate-select index 2 = 5.4 Gbps, 4 lanes).
+- Brightness: OLED panels have no PWM backlight; brightness goes over the eDP AUX channel (DPCD 0x700 caps, 0x720
+  backlight mode / enable, 0x722–0x723 brightness; i915 `intel_dp_aux_backlight.c`). Not supported yet ("IrisXe-Backlight
+  not available", slider greyed out).
+- Display sleep: after idle display sleep the OLED stayed black (system responsive, reboot needed). Waiting for the
+  IrisXeFB log of that moment. Workaround: `sudo pmset -a displaysleep 0`.
 
 ## 3. Testing rules (for everyone)
 - Builds: GitHub Actions → **IrisXe build**, run automatically for every push to `main` and every pull request (version from `Makefile`).
