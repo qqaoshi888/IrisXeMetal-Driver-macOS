@@ -8,7 +8,7 @@ What is left and how to help: [ROADMAP.md](ROADMAP.md) · [CONTRIBUTING.md](CONT
 
 ## Progress
 
-Rough estimates, updated with each build (v0.70.33):
+Rough estimates, updated with each build (v0.70.35):
 
 ```
 Display (panel, HiDPI, EDID)       ████████████████████ 100%
@@ -119,6 +119,7 @@ Useful extras:
 |---|---|
 | `-irisxecopy` | GPU desktop: copy each frame with the CPU instead of showing it directly |
 | `-irisxelowva` | Programs get 512 MB of GPU addresses instead of 3.5 GB (automatic on macOS 26 Tahoe since v0.70.32: the high range maps nothing there, issue #8) |
+| `-irisxehighva` | macOS 26 Tahoe: programs get the 3 GB high GPU address range like on Sequoia (test, v0.70.35; Tahoe uses the 512 MB low range by default) |
 | `-irisxenotahoereg` | macOS 26 Tahoe: don't publish the accelerator by itself (since v0.70.33 it is, as `-irisxeaccelreg` does; without it Metal sees no GPU on Tahoe) |
 | `-irisxenobatch` | One draw per GPU job |
 | `-irisxeasync` | Asynchronous command buffers on |
