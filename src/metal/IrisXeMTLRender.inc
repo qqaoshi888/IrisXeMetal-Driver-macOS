@@ -1111,6 +1111,7 @@ static void drawWith(id cb, XeRState *st, NSUInteger prim, NSUInteger start, NSU
         for (unsigned i = 0; i < XE_DRAW_MAX_FTEX; i++) {
             id tb = nil;
             texDesc(st->ftex[i], (XeTexDescU *)&d->tex[i], &tb);
+            texSwz(st->ftex[i], (XeTexDescU *)&d->tex[i]);            // v0.70.37
             if (st->ftexBase[i]) d->tex[i].pad |= ((uint32_t)(st->ftexBase[i] - 1) << 8) | (1u << 17);
             if (tb) { if (nres < 62) res[nres++] = tb; d->ntex = i + 1; }
         }
@@ -1121,6 +1122,7 @@ static void drawWith(id cb, XeRState *st, NSUInteger prim, NSUInteger start, NSU
         for (unsigned i = 0; i < XE_DRAW_MAX_TEX; i++) {          // v0.47.0: vertex textures
             id tb = nil;
             texDesc(st->vtex[i], (XeTexDescU *)&d->vtex[i], &tb);
+            texSwz(st->vtex[i], (XeTexDescU *)&d->vtex[i]);           // v0.70.37
             if (tb) { if (nres < 62) res[nres++] = tb; d->nvtex = i + 1; }
         }
         for (unsigned i = 0; i < XE_DRAW_MAX_SAMP; i++) {

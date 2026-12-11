@@ -46,7 +46,43 @@ typedef struct {
     id srcBuf; NSUInteger srcOff, srcBpr; bool srcWritten;
     uint32_t srcSerial;                  // v0.68.45: the render encoder it was last refreshed for (gEncSerial)
     bool tiledColor;             // v0.57.7: a Y-tiled colour texture (test: IRISXE_TILED=1; 2D, one level, own memory)
+    uint32_t swz;                // v0.70.37: MTLTextureSwizzleChannels (red | green << 8 | blue << 16 | alpha << 24), 0 = default
 } XeTex;
+// v0.70.37: texture swizzle (MTLTextureDescriptor.swizzle, views with swizzle). Tahoe's glass (Dock, sidebars) samples
+// its backdrop and divides the colour by its alpha; a backdrop made from an opaque surface has no real alpha and is read
+// with swizzle (R, G, B, One) on Apple GPUs. Without it the alpha was the memory's 0 and the division turned the
+// backdrop into black and white noise (issue #8). Sampling with alpha = One uses the hardware's matching "X" format.
+#define XE_SWZ_DEFAULT 0x05040302u           // red, green, blue, alpha
+#define XE_SWZ_RGB1    0x01040302u           // red, green, blue, one
+static uint32_t swzRGB1Format(uint32_t gen) {   // ISL_FORMAT_*: the same texels with alpha read as 1 (sampling only)
+    switch (gen) {
+    case 192: return 233;    // B8G8R8A8_UNORM -> B8G8R8X8_UNORM
+    case 193: return 234;    // B8G8R8A8_UNORM_SRGB -> B8G8R8X8_UNORM_SRGB
+    case 199: return 235;    // R8G8B8A8_UNORM -> R8G8B8X8_UNORM
+    case 200: return 236;    // R8G8B8A8_UNORM_SRGB -> R8G8B8X8_UNORM_SRGB
+    case 209: return 238;    // B10G10R10A2_UNORM -> B10G10R10X2_UNORM
+    case 128: return 142;    // R16G16B16A16_UNORM -> R16G16B16X16_UNORM
+    case 132: return 143;    // R16G16B16A16_FLOAT -> R16G16B16X16_FLOAT
+    case 0:   return 6;      // R32G32B32A32_FLOAT -> R32G32B32X32_FLOAT
+    default:  return 0;
+    }
+}
+static uint32_t swzRead(id obj, const char *sel) {
+    SEL s = sel_registerName(sel);
+    if (!obj || ![obj respondsToSelector:s]) return 0;
+    uint32_t v = ((uint32_t (*)(id, SEL))objc_msgSend)(obj, s);   // a 4-byte struct comes back in eax
+    return v == XE_SWZ_DEFAULT ? 0 : v;
+}
+static void swzLog(const char *what, uint32_t swz, NSUInteger pf) {
+    static NSMutableSet *seen;
+    @synchronized ([NSObject class]) {
+        if (!seen) seen = [NSMutableSet new];
+        NSString *k = [NSString stringWithFormat:@"%s-%08x-%lu", what, swz, (unsigned long)pf];
+        if ([seen containsObject:k]) return;
+        [seen addObject:k];
+    }
+    os_log(gLog, "IrisXeMTL: texture swizzle %08x format %lu: %{public}s", swz, (unsigned long)pf, what);
+}
 // v0.57.7: textures made inside other paths (IOSurface, buffer textures) get their memory replaced: never tiled
 static __thread bool gTexNoTile;
 // MTLPixelFormat of a depth / stencil texture: depth bytes per texel (0 = none), stencil plane
@@ -191,6 +227,7 @@ static id xe_newTexture(id self, SEL _cmd, id desc) {
     if (apiType != type) x->apiType1 = apiType + 1;
     x->samples = askedSamples ? askedSamples : 1;
     x->usage = ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, sel_registerName("usage"));
+    x->swz = swzRead(desc, "swizzle");                       // v0.70.37
     x->storage = ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, sel_registerName("storageMode"));
     x->pitch = (w * bpp + 63) & ~(NSUInteger)63;
     x->qpitch = (h + 3) & ~(NSUInteger)3;
@@ -298,6 +335,14 @@ static id xe_texNil(id s, SEL c)            { return nil; }
 // crashed on a nil view). A view shares the texture's memory and layout; for now the whole texture (all levels and
 // slices) with a pixel format of the same size per texel (sRGB <-> linear, Uint <-> Unorm ...) and a type with the
 // same number of layers (2D <-> 2D array of one). Anything else: nil, logged once per kind.
+static id texView(id self, NSUInteger pf, NSUInteger type, NSRange lv, NSRange sl, bool full);
+static id xe_texViewSwz(id self, SEL _cmd, NSUInteger pf, NSUInteger type, NSRange lv, NSRange sl, uint32_t swz) {   // v0.70.37
+    id t = texView(self, pf, type, lv, sl, true);
+    XeTex *v = t ? tex(t) : NULL;
+    if (v) v->swz = swz == XE_SWZ_DEFAULT ? 0 : swz;
+    return t;
+}
+static uint32_t xe_texSwizzle(id self, SEL _cmd) { XeTex *x = tex(self); return x && x->swz ? x->swz : XE_SWZ_DEFAULT; }
 static id texView(id self, NSUInteger pf, NSUInteger type, NSRange lv, NSRange sl, bool full) {
     XeTex *x = tex(self);
     if (!x) return nil;
@@ -468,6 +513,14 @@ static void texDesc(id t, XeTexDescU *d, id *bufOut) {
     if (x->isDepth || x->tiledColor) d->pad |= 1u << 16;     // v0.37.0: the depth plane, Y-tiled (qpitch = rows allocated); v0.57.7 + tiled colour
     else if (x->isStencil) d->va = 0;                        // stencil-only: not readable in shaders yet
     *bufOut = x->buf;
+}
+// v0.70.37: a texture a shader samples: its swizzle. (R, G, B, One) -> the format's X variant; others are logged once.
+static void texSwz(id t, XeTexDescU *d) {
+    XeTex *x = t ? tex(t) : NULL;
+    if (!x || !x->swz || !d->va) return;
+    uint32_t g = x->swz == XE_SWZ_RGB1 ? swzRGB1Format(d->format) : 0;
+    if (g) { d->format = g; swzLog("alpha read as 1 (X format)", x->swz, x->format); }
+    else swzLog("not supported yet (sampled as R G B A)", x->swz, x->format);
 }
 
 // ---- v0.38.0: IOSurface-backed textures ----
@@ -871,6 +924,9 @@ static void registerTextureClasses(void) {
         addT(gTexClass, "newTextureViewWithPixelFormat:", (IMP)xe_texViewPF, "@24@0:8Q16");                     // v0.68.24
         addT(gTexClass, "newTextureViewWithPixelFormat:textureType:levels:slices:", (IMP)xe_texViewFull,
              "@64@0:8Q16Q24{_NSRange=QQ}32{_NSRange=QQ}48");
+        addT(gTexClass, "newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:", (IMP)xe_texViewSwz,
+             "@68@0:8Q16Q24{_NSRange=QQ}32{_NSRange=QQ}48{?=CCCC}64");                                         // v0.70.37
+        addT(gTexClass, "swizzle", (IMP)xe_texSwizzle, "{?=CCCC}16@0:8");
         addT(gTexClass, "heap", (IMP)xe_texParent, "@16@0:8");
         addT(gTexClass, "cpuCacheMode", (IMP)xe_texZero, "Q16@0:8");
         addT(gTexClass, "hazardTrackingMode", (IMP)xe_texZero, "Q16@0:8");
