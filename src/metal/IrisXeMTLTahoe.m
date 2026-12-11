@@ -13,6 +13,9 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <os/log.h>
+#import <Metal/Metal.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static os_log_t tLog;
 
@@ -113,12 +116,119 @@ static void noteTex(id t, NSUInteger idx) {
            (unsigned long)idx, (unsigned long)pf, (unsigned long)w, (unsigned long)h, (unsigned long)lv, (unsigned long)use,
            ios ? "IOSurface " : "", buf ? "on a buffer " : "", label ?: @"-");
 }
+// ---- v0.70.39: what the glass reads, as pixels ----
+// `sudo touch /var/tmp/irisxe-glass-dump`: WindowServer saves the textures its fragment shaders sample at slots 3 and 4
+// (the glass shaders' backdrop and shape) as raw files in /var/tmp/irisxe-glass/ - every mip level, read when the command
+// buffer has finished - 24 textures at most per WindowServer run. Shows whether the backdrop is already noise (it was
+// made wrongly) or clean (the glass shader computes wrong values).
+static NSUInteger bppOf(NSUInteger pf) {
+    switch (pf) {
+    case 1: case 10: return 1;                                     // A8 / R8
+    case 25: case 30: return 2;                                    // R16Float / RG8
+    case 55: case 70: case 71: case 80: case 81: case 90: case 94: return 4;
+    case 115: return 8;                                            // RGBA16Float
+    default: return 0;
+    }
+}
+static int gDumps;
+static void dumpMaybe(id enc, id t, NSUInteger idx) {
+    if (!t || (idx != 3 && idx != 4) || gDumps >= 24) return;
+    static uint32_t tick;
+    static bool armed;
+    if ((tick++ & 31) == 0) armed = access("/var/tmp/irisxe-glass-dump", F_OK) == 0;
+    if (!armed) return;
+    NSUInteger pf = ((NSUInteger (*)(id, SEL))objc_msgSend)(t, sel_registerName("pixelFormat"));
+    NSUInteger bpp = bppOf(pf);
+    NSUInteger w = ((NSUInteger (*)(id, SEL))objc_msgSend)(t, sel_registerName("width"));
+    NSUInteger h = ((NSUInteger (*)(id, SEL))objc_msgSend)(t, sel_registerName("height"));
+    NSUInteger lv = ((NSUInteger (*)(id, SEL))objc_msgSend)(t, sel_registerName("mipmapLevelCount"));
+    NSUInteger type = ((NSUInteger (*)(id, SEL))objc_msgSend)(t, sel_registerName("textureType"));
+    if (!bpp || type != 2 || w * h > 4096 * 4096 || ![t respondsToSelector:sel_registerName("getBytes:bytesPerRow:fromRegion:mipmapLevel:")]) return;
+    id cb = [enc respondsToSelector:sel_registerName("commandBuffer")] ? ((id (*)(id, SEL))objc_msgSend)(enc, sel_registerName("commandBuffer")) : nil;
+    if (!cb) return;
+    id label = ((id (*)(id, SEL))objc_msgSend)(t, sel_registerName("label"));
+    NSString *ls = [[(label ?: @"-") description] stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+    // only the kinds the glass can read (backdrops, Core Animation surfaces and offscreen images), each kind once
+    if ([ls rangeOfString:@"Backdrop"].location == NSNotFound && [ls rangeOfString:@"coreanimation.surface"].location == NSNotFound &&
+        [ls rangeOfString:@"ImageOffscreen"].location == NSNotFound) return;
+    if (ls.length > 60) ls = [ls substringToIndex:60];
+    static NSMutableSet *done;
+    NSString *k = [NSString stringWithFormat:@"%lu-%@-%lu-%lu-%lu-%lu", (unsigned long)idx, ls, (unsigned long)pf,
+                   (unsigned long)w, (unsigned long)h, (unsigned long)lv];
+    int n;
+    @synchronized ([NSObject class]) {
+        if (!done) done = [NSMutableSet new];
+        if (gDumps >= 24 || [done containsObject:k]) return;
+        [done addObject:k];
+        n = ++gDumps;
+    }
+    [t retain];
+    ((void (*)(id, SEL, id))objc_msgSend)(cb, sel_registerName("addCompletedHandler:"), ^(id b) {
+        @autoreleasepool {
+        mkdir("/var/tmp/irisxe-glass", 0777);
+        chmod("/var/tmp/irisxe-glass", 0777);
+        for (NSUInteger l = 0; l < lv && l < 16; l++) {
+            NSUInteger lw = MAX(w >> l, 1), lh = MAX(h >> l, 1);
+            NSMutableData *d = [NSMutableData dataWithLength:lw * lh * bpp];
+            MTLRegion r = MTLRegionMake2D(0, 0, lw, lh);
+            ((void (*)(id, SEL, void *, NSUInteger, MTLRegion, NSUInteger))objc_msgSend)(t,
+                sel_registerName("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), d.mutableBytes, lw * bpp, r, l);
+            NSString *fp = [NSString stringWithFormat:@"/var/tmp/irisxe-glass/%02d-slot%lu-%@-f%lu-%lux%lu-L%lu.raw", n,
+                            (unsigned long)idx, ls, (unsigned long)pf, (unsigned long)lw, (unsigned long)lh, (unsigned long)l];
+            [d writeToFile:fp atomically:NO];
+        }
+        [t release];
+        }
+    });
+    os_log(tLog, "IrisXeMTL: glass dump %d: slot %lu %{public}@ format %lu %lux%lu mips %lu", n, (unsigned long)idx, ls,
+           (unsigned long)pf, (unsigned long)w, (unsigned long)h, (unsigned long)lv);
+}
+// how WindowServer fills its textures: every kind of render pass (colour attachment 0) and generateMipmaps, once each
+static IMP gOrigRenderEnc, gOrigGenMips;
+static id t_renderEnc(id self, SEL _cmd, id rpd) {
+    static NSMutableSet *seen;
+    static int lines;
+    id ca = rpd ? ((id (*)(id, SEL, NSUInteger))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(rpd, sel_registerName("colorAttachments")),
+                                                             sel_registerName("objectAtIndexedSubscript:"), 0) : nil;
+    id t = ca ? ((id (*)(id, SEL))objc_msgSend)(ca, sel_registerName("texture")) : nil;
+    if (t) {
+        NSUInteger lvl = ((NSUInteger (*)(id, SEL))objc_msgSend)(ca, sel_registerName("level"));
+        NSUInteger load = ((NSUInteger (*)(id, SEL))objc_msgSend)(ca, sel_registerName("loadAction"));
+        NSUInteger store = ((NSUInteger (*)(id, SEL))objc_msgSend)(ca, sel_registerName("storeAction"));
+        NSUInteger pf = ((NSUInteger (*)(id, SEL))objc_msgSend)(t, sel_registerName("pixelFormat"));
+        NSUInteger w = ((NSUInteger (*)(id, SEL))objc_msgSend)(t, sel_registerName("width"));
+        NSUInteger h = ((NSUInteger (*)(id, SEL))objc_msgSend)(t, sel_registerName("height"));
+        NSUInteger lv = ((NSUInteger (*)(id, SEL))objc_msgSend)(t, sel_registerName("mipmapLevelCount"));
+        id label = ((id (*)(id, SEL))objc_msgSend)(t, sel_registerName("label"));
+        NSString *k = [NSString stringWithFormat:@"%lu-%lu-%lu-%lu-%lu-%lu-%@", (unsigned long)lvl, (unsigned long)load,
+                       (unsigned long)store, (unsigned long)pf, (unsigned long)(w > 512 ? 512 : w), (unsigned long)lv, label ?: @""];
+        bool log = false;
+        @synchronized ([NSObject class]) {
+            if (!seen) seen = [NSMutableSet new];
+            if (lines < 80 && ![seen containsObject:k]) { [seen addObject:k]; lines++; log = true; }
+        }
+        if (log) os_log(tLog, "IrisXeMTL: render pass into format %lu %lux%lu mips %lu level %lu load %lu store %lu label %{public}@",
+                        (unsigned long)pf, (unsigned long)w, (unsigned long)h, (unsigned long)lv, (unsigned long)lvl,
+                        (unsigned long)load, (unsigned long)store, label ?: @"-");
+    }
+    return ((id (*)(id, SEL, id))gOrigRenderEnc)(self, _cmd, rpd);
+}
+static void t_genMips(id self, SEL _cmd, id t) {
+    static int n;
+    if (n++ < 20) {
+        id label = t ? ((id (*)(id, SEL))objc_msgSend)(t, sel_registerName("label")) : nil;
+        os_log(tLog, "IrisXeMTL: generateMipmaps for %{public}@ (%lu levels)", label ?: @"-",
+               t ? (unsigned long)((NSUInteger (*)(id, SEL))objc_msgSend)(t, sel_registerName("mipmapLevelCount")) : 0ul);
+    }
+    ((void (*)(id, SEL, id))gOrigGenMips)(self, _cmd, t);
+}
 static void t_setFTex(id self, SEL _cmd, id t, NSUInteger idx) {
+    dumpMaybe(self, t, idx);
     noteTex(t, idx);
     ((void (*)(id, SEL, id, NSUInteger))gOrigSetFTex)(self, _cmd, t, idx);
 }
 static void t_setFTexs(id self, SEL _cmd, const id *ts, NSRange r) {
-    for (NSUInteger i = 0; ts && i < r.length; i++) noteTex(ts[i], r.location + i);
+    for (NSUInteger i = 0; ts && i < r.length; i++) { dumpMaybe(self, ts[i], r.location + i); noteTex(ts[i], r.location + i); }
     ((void (*)(id, SEL, const id *, NSRange))gOrigSetFTexs)(self, _cmd, ts, r);
 }
 static void xe_tahoe_glass(void) {
@@ -137,6 +247,10 @@ static void xe_tahoe_glass(void) {
     Method m2 = class_getInstanceMethod(r, sel_registerName("setFragmentTextures:withRange:"));
     if (m1) gOrigSetFTex = method_setImplementation(m1, (IMP)t_setFTex);
     if (m2) gOrigSetFTexs = method_setImplementation(m2, (IMP)t_setFTexs);
+    Method m3 = class_getInstanceMethod(objc_getClass("IrisXeMTLCommandBuffer"), sel_registerName("renderCommandEncoderWithDescriptor:"));
+    Method m4 = class_getInstanceMethod(objc_getClass("IrisXeMTLBlitCommandEncoder"), sel_registerName("generateMipmapsForTexture:"));
+    if (m3) gOrigRenderEnc = method_setImplementation(m3, (IMP)t_renderEnc);    // v0.70.39
+    if (m4) gOrigGenMips = method_setImplementation(m4, (IMP)t_genMips);
 }
 
 __attribute__((constructor))
