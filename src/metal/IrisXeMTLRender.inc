@@ -277,6 +277,7 @@ static void saveFailedAIR(NSData *bc, NSString *name, NSString *kind) {
     }
     os_log(gLog, "IrisXeMTL: the AIR of %{public}@ saved in %{public}@ (%d)", name, path, ok);
 }
+static id builtinLibrary(id dev);
 static id newRenderPipeline(id dev, id desc, NSError **err) {
     NSString *msg = nil;
     XeRPipe *p = calloc(1, sizeof(XeRPipe));
@@ -290,6 +291,13 @@ static id newRenderPipeline(id dev, id desc, NSError **err) {
     {
         id vf = ((id (*)(id, SEL))objc_msgSend)(desc, sel_registerName("vertexFunction"));
         id ff = ((id (*)(id, SEL))objc_msgSend)(desc, sel_registerName("fragmentFunction"));
+        // v0.70.42: no fragment function = a depth / stencil only pass (Metal allows it; Tahoe's popovers and the
+        // emoji picker use it): our own empty fragment function (no color written) stands in for it
+        if (!ff && vf) {
+            id lib = builtinLibrary(dev);
+            ff = lib ? [((id (*)(id, SEL, id))objc_msgSend)(lib, sel_registerName("newFunctionWithName:"), @"irisxe_nocolor_fs") autorelease] : nil;
+            if (ff) os_log(gLog, "IrisXeMTL: render pipeline without a fragment function: depth / stencil only (irisxe_nocolor_fs)");
+        }
         NSString *why = nil;
         XeRenderCompileFn compile = renderCompilerEntry(&why);
         char vlog[512] = "", flog[512] = "";

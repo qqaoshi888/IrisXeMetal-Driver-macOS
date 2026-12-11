@@ -24,3 +24,8 @@ fragment float4 irisxe_copy_fs(XeBOut in [[stage_in]], texture2d<float> t [[text
 fragment float4 irisxe_copyrect_fs(XeBOut in [[stage_in]], texture2d<float> t [[texture(0)]], constant int4 &o [[buffer(0)]]) {
     return t.read(uint2(int2(in.pos.xy) + o.xy));
 }
+
+// v0.70.42: render pipelines made without a fragment function (depth / stencil only passes, e.g. Core Animation's
+// popover and mask shapes on Tahoe) get this one: it writes no color, so only depth / stencil are written
+fragment void irisxe_nocolor_fs() {
+}

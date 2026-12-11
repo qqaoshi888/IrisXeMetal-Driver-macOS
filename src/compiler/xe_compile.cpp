@@ -62,6 +62,17 @@ struct Val {
 
 struct Fail { std::string msg; };
 
+// v0.70.41: hoistConstLoads is skipped for fragment functions that can discard (issue #8): Tahoe's Liquid Glass
+// shaders (glass_background_*: discard, fwidth, deep if/else) drew white specks with it and none without it
+// (/Library/Preferences/irisxe-compiler "nohoist" test on hardware). The colour shaders that gain from it never discard.
+static bool callsDiscard(LLVMValueRef entry) {
+    llvm::Function *F = llvm::unwrap<llvm::Function>(entry);
+    for (auto &BB : *F) for (auto &I : BB)
+        if (auto *C = llvm::dyn_cast<llvm::CallInst>(&I))
+            if (llvm::Function *cf = C->getCalledFunction())
+                if (cf->getName() == "air.discard_fragment") return true;
+    return false;
+}
 class Compiler {
 public:
     std::vector<Inst> code;
@@ -102,7 +113,8 @@ public:
         int entryConst = 0;
         for (LLVMValueRef I = LLVMGetFirstInstruction(entryB); I; I = LLVMGetNextInstruction(I))
             if (LLVMGetInstructionOpcode(I) == LLVMLoad && LLVMGetPointerAddressSpace(LLVMTypeOf(LLVMGetOperand(I, 0))) == 2) entryConst++;
-        bool keepEntry = !getenv("XEC_NOOVERLAP") && !getenv("XEC_NOHOIST") && entryConst <= 32 && !spillMode;   // v0.62.2: not when spilling
+        bool keepEntry = !getenv("XEC_NOOVERLAP") && !getenv("XEC_NOHOIST") && entryConst <= 32 && !spillMode &&
+                         !callsDiscard(fn);   // v0.70.41: as "nohoist" for fragment functions that can discard   // v0.62.2: not when spilling
         for (LLVMBasicBlockRef b = LLVMGetFirstBasicBlock(fn); b; b = LLVMGetNextBasicBlock(b))
             for (LLVMValueRef I = LLVMGetFirstInstruction(b); I; I = LLVMGetNextInstruction(I)) {
                 LLVMOpcode op = LLVMGetInstructionOpcode(I);
@@ -4539,7 +4551,7 @@ static int compileRenderOnce(const void *bitcode, size_t len, const char *functi
         rc = -1;
     } else {
         LLVMValueRef fn = LLVMGetNamedFunction(c.mod, function);
-        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); splitSincos(fn); foldConstants(fn); if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOUNROLL")) unrollShortLoops(fn); if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOHOIST") && !c.spillMode && spills.empty() && !pressureTarget) hoistConstLoads(fn);   /* v0.62.2: not when spilling (white window outlines) */ if (getenv("XEC_NOSINK") == nullptr) { sinkAcrossBlocks(fn); sinkSamples(fn); } if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOGROUP") && ((!c.spillMode && spills.empty() && !pressureTarget) || getenv("XEC_GROUPSPILL"))) groupReads(fn);   /* v0.61.1: not when spilling (the spill code then lost a sample's value: white window edges) */ if (getenv("XEC_DUMPIR")) LLVMPrintModuleToFile(c.mod, getenv("XEC_DUMPIR"), nullptr);
+        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); splitSincos(fn); foldConstants(fn); if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOUNROLL")) unrollShortLoops(fn); if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOHOIST") && !c.spillMode && spills.empty() && !pressureTarget && !callsDiscard(fn)) hoistConstLoads(fn);   /* v0.62.2: not when spilling (white window outlines) */ if (getenv("XEC_NOSINK") == nullptr) { sinkAcrossBlocks(fn); sinkSamples(fn); } if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOGROUP") && ((!c.spillMode && spills.empty() && !pressureTarget) || getenv("XEC_GROUPSPILL"))) groupReads(fn);   /* v0.61.1: not when spilling (the spill code then lost a sample's value: white window edges) */ if (getenv("XEC_DUMPIR")) LLVMPrintModuleToFile(c.mod, getenv("XEC_DUMPIR"), nullptr);
             if (getenv("XEC_STATS") && spills.empty()) maxLiveStats(fn);
             c.origIdx = numberInstructions(fn);
             if (!spills.empty()) applySpills(fn, c.origIdx, spills);
