@@ -640,8 +640,11 @@ OSObject *IrisXeAccelerator::makeTask(const char *who) {
     // v0.70.35: -irisxehighva = the high range on Tahoe too (test, issue #8: with the accelerator registered since
     // 0.70.33, WindowServer at 3456x2160 ran out of the 512 MB low range - 334 newBuffer failures, then "no GPU memory
     // for private arrays". 0.70.30's failures may have come from the missing registration, not from the high range.)
-    bool hi = !PE_parse_boot_argn("-irisxelowva", nullptr, 0) && coreABI() >= 9 &&
-              (version_major < 25 || PE_parse_boot_argn("-irisxehighva", nullptr, 0));
+    // v0.70.36: the high range is the default on Tahoe again. htom78's -irisxehighva test (issue #8): draws ok, no
+    // WindowServer abort; the only failed pages were Apple's own commitIntoGPUPageTable into the shared space 0
+    // (Tahoe calls it, Sequoia never did; space 0 has no high range), which programs never use - their pages are
+    // mapped into their own space when a command uses them. -irisxelowva: the 512 MB low range as in 0.70.32..35.
+    bool hi = !PE_parse_boot_argn("-irisxelowva", nullptr, 0) && coreABI() >= 9;
     IORangeAllocator *ra = IORangeAllocator::withRange(hi ? IRISXE_HI_END - 1 : kGPUVASize - 1, 0x1000, 0x1000, 0);
     if (!ra) { note(who, false); return nullptr; }
     if (hi) ra->allocateRange(0, IRISXE_HI_VA);    // below 1 GB: IrisXeCore's own pages (draw state, screen)
