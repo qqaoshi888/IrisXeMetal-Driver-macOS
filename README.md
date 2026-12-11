@@ -8,7 +8,7 @@ What is left and how to help: [ROADMAP.md](ROADMAP.md) · [CONTRIBUTING.md](CONT
 
 ## Progress
 
-Rough estimates, updated with each build (v0.70.35):
+Rough estimates, updated with each build (v0.70.36):
 
 ```
 Display (panel, HiDPI, EDID)       ████████████████████ 100%
@@ -118,8 +118,7 @@ Useful extras:
 | Boot-arg | Effect |
 |---|---|
 | `-irisxecopy` | GPU desktop: copy each frame with the CPU instead of showing it directly |
-| `-irisxelowva` | Programs get 512 MB of GPU addresses instead of 3.5 GB (automatic on macOS 26 Tahoe since v0.70.32: the high range maps nothing there, issue #8) |
-| `-irisxehighva` | macOS 26 Tahoe: programs get the 3 GB high GPU address range like on Sequoia (test, v0.70.35; Tahoe uses the 512 MB low range by default) |
+| `-irisxelowva` | Programs get 512 MB of GPU addresses instead of 3 GB (Tahoe used this by default in v0.70.32-0.70.35; since v0.70.36 Tahoe uses the 3 GB range like Sequoia, issue #8) |
 | `-irisxenotahoereg` | macOS 26 Tahoe: don't publish the accelerator by itself (since v0.70.33 it is, as `-irisxeaccelreg` does; without it Metal sees no GPU on Tahoe) |
 | `-irisxenobatch` | One draw per GPU job |
 | `-irisxeasync` | Asynchronous command buffers on |
@@ -179,4 +178,6 @@ ioreg -l -w0 | grep -E '"IrisXe-(GPU|GPUFreq|DisplayPipe|FrameTiming|AccelVersio
 
 ## Legal
 
-This project contains no Apple code. Hardware knowledge comes from Intel's public documentation and the open-source Linux i915 driver. Apple interfaces are documented clean-room style, from names and observed behaviour.
+This project contains no Apple code. Hardware knowledge comes from Intel's public documentation and the open-source Linux i915 driver.
+
+Apple interfaces are documented clean-room style, from names and observed behaviour.
