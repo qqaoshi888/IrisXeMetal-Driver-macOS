@@ -2269,12 +2269,17 @@ int IrisXeProbe::mtlBuildDraw(const XeDrawDesc *d, volatile UInt32 *base, UInt32
                                    : (draw && k - 8 < d->ntex ? (const XeTexDesc *)&d->tex[k - 8] : &none);
         UInt32 base = (t->pad >> 8) & 0xFF;
         const UInt32 ssAt = k < 16 ? SRF_SS + 64 * k : SRF_SSX + 64 * (k - 16);
-        if (k < 8) packSurfaceState(sf + ssAt / 4, *t, base);                        // render target: its level
-        // v0.63.2 fill-rate test: render targets through MOCS 61 (L3 write-back, LLC bypassed: lines go to memory
-        // whole, never read first) or 60 (L3 bypassed, LLC write-back) instead of 2 (both write-back)
-        if (k < 8 && k < d->nrt && (mtlPSTest == 3 || mtlPSTest == 4))
-            sf[ssAt / 4 + 1] = (sf[ssAt / 4 + 1] & 0x81FFFFFFu) | ((mtlPSTest == 3 ? 61u : 60u) << 25);
-        else packSurfaceState(sf + ssAt / 4, *t, (t->pad & TEX_ONELEVEL) ? 0 : texLevels(*t) - 1 - base, base);
+        // v0.70.40: render targets keep "the level they draw into" (issue #8). Before, the texture form below ran for
+        // render targets too and overwrote it with (levels - 1 - level): a mip level k of an n-level texture was drawn
+        // into level n-1-k, so Core Animation's mip chains (Tahoe's Liquid Glass backdrops, generateMipmaps) held
+        // empty levels and the glass read black / white noise. One-level render targets were not affected.
+        if (k < 8) {
+            packSurfaceState(sf + ssAt / 4, *t, base);                                // render target: its level
+            // v0.63.2 fill-rate test: render targets through MOCS 61 (L3 write-back, LLC bypassed: lines go to memory
+            // whole, never read first) or 60 (L3 bypassed, LLC write-back) instead of 2 (both write-back)
+            if (k < d->nrt && (mtlPSTest == 3 || mtlPSTest == 4))
+                sf[ssAt / 4 + 1] = (sf[ssAt / 4 + 1] & 0x81FFFFFFu) | ((mtlPSTest == 3 ? 61u : 60u) << 25);
+        } else packSurfaceState(sf + ssAt / 4, *t, (t->pad & TEX_ONELEVEL) ? 0 : texLevels(*t) - 1 - base, base);
         sf[SRF_BTPS / 4 + k] = ssAt;
         if (bp) bp[SRF_BTPS / 4 + k] = ssAt + sBias;           // v0.70.21
         if (k < 8) sf[SRF_BTCLR / 4 + 8 * k] = SRF_SS + 64 * k;
