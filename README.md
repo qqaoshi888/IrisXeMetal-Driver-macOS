@@ -8,7 +8,7 @@ What is left and how to help: [ROADMAP.md](ROADMAP.md) · [CONTRIBUTING.md](CONT
 
 ## Progress
 
-Rough estimates, updated with each build (v0.70.41):
+Rough estimates, updated with each build (v0.70.42):
 
 ```
 Display (panel, HiDPI, EDID)       ████████████████████ 100%
@@ -36,7 +36,7 @@ Full acceleration overall          ███████████████
 - 🚧 HEVC and VP9 video decoding, and less CPU use while decoding. HEVC step 1 (v0.70.32): `sudo sysctl debug.irisxe_hevc=1` offers HEVC and records the commands for the Gen12 translator; nothing runs on the GPU yet
 - 🚧 Opening the lid does not wake the laptop (press a key or the trackpad); needs an OpenCore ACPI patch, not the GPU driver
 - 🚧 Metal for every app (today only the desktop, wallpapers and listed apps use the GPU)
-- 🚧 macOS 26 Tahoe (issue #8): GPU desktop works; Liquid Glass backgrounds (Dock, sidebars) are being fixed (v0.70.40: mip levels fixed in IrisXeCore; v0.70.41: glass shaders without the constant-hoisting speed-up, no more specks; depth / stencil only pipelines)
+- 🚧 macOS 26 Tahoe (issue #8): GPU desktop works; Liquid Glass backgrounds (Dock, sidebars) are being fixed (v0.70.40: mip levels fixed in IrisXeCore; v0.70.41: glass shaders without the constant-hoisting speed-up, no more specks; depth / stencil only pipelines; v0.70.42: linked functions (`custom_fn`) for RenderBox custom effects: login clock, Spotlight, emoji picker, Safari popovers)
 
 ## How it works
 
@@ -100,6 +100,8 @@ Required:
 ```
 
 Keep your other boot-args in front, for example `keepsyms=1 -irisxefb -irisxegpu -irisxeaccel -irisxemetal`.
+
+**AMFI boot-args are needed for the GPU desktop:** `amfi_get_out_of_my_way=0x1 amfi=0x80`. WindowServer is an Apple platform program and only loads libraries signed by Apple; without these it rejects `IrisXeMTLDriver.bundle` ("mapping process is a platform binary, but mapped file is not") and restarts in a loop (tested on Tahoe 26.7.3 with AMFIPass, issue #8). Side effect: privacy prompts (microphone, camera) are not shown for some apps; add those permissions by hand.
 
 Useful extras:
 

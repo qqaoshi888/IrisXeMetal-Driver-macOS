@@ -240,6 +240,57 @@ static NSData *fnBitcode(id fn) {
 }
 static NSString *fnName(id fn) { return fn ? ((NSString *(*)(id, SEL))objc_msgSend)(fn, sel_registerName("name")) : nil; }
 
+// v0.70.42: linked visible functions (issue #8: Tahoe's RenderBox custom effects call "custom_fn", given by the app in
+// the descriptor's vertex/fragmentLinkedFunctions). A shader that refers to one goes to the compiler as a package:
+//   "IXLK" | u32 count | u32 main length | count x { u32 length, u32 name length } | main AIR | count x { name, AIR }
+// (src/compiler/xe_compile.cpp readLinkPkg); the compiler copies the functions in. The package is also the cache key.
+static void addFns(NSMutableArray *a, id arr) {
+    if (![arr isKindOfClass:[NSArray class]]) return;
+    for (id f in (NSArray *)arr) if (f && ![a containsObject:f]) [a addObject:f];
+}
+static id msgIf(id o, const char *sel) {
+    SEL s = sel_registerName(sel);
+    return o && [o respondsToSelector:s] ? ((id (*)(id, SEL))objc_msgSend)(o, s) : nil;
+}
+static NSData *withLinkedFunctions(NSData *bc, id desc, const char *stage, id fn) {
+    static const char tag[] = "MTL_VISIBLE_FN_REF";
+    if (!bc || !memmem(bc.bytes, bc.length, tag, sizeof(tag) - 1)) return bc;
+    char sel[64];
+    snprintf(sel, sizeof(sel), "%sLinkedFunctions", stage);
+    id lf = msgIf(desc, sel);
+    NSMutableArray *fns = [NSMutableArray array];
+    addFns(fns, msgIf(lf, "functions"));
+    addFns(fns, msgIf(lf, "binaryFunctions"));
+    addFns(fns, msgIf(lf, "privateFunctions"));
+    id groups = msgIf(lf, "groups");
+    if ([groups isKindOfClass:[NSDictionary class]]) for (id k in (NSDictionary *)groups) addFns(fns, [(NSDictionary *)groups objectForKey:k]);
+    NSMutableData *pkg = [NSMutableData data];
+    NSMutableData *body = [NSMutableData data];
+    NSMutableString *what = [NSMutableString string];
+    uint32_t n = 0;
+    NSMutableData *table = [NSMutableData data];
+    for (id f in fns) {
+        NSString *nm = fnName(f) ?: @"?";
+        NSData *fb = fnBitcode(f);
+        [what appendFormat:@"%s%@%s", what.length ? ", " : "", nm, fb ? "" : " (no AIR)"];
+        if (!fb || fb.length > 0x7fffffff) continue;
+        NSData *nd = [nm dataUsingEncoding:NSUTF8StringEncoding];
+        uint32_t ent[2] = { (uint32_t)fb.length, (uint32_t)nd.length };
+        [table appendBytes:ent length:sizeof(ent)];
+        [body appendData:nd];
+        [body appendData:fb];
+        n++;
+    }
+    uint32_t hdr[3] = { 0x4b4c5849u, n, (uint32_t)bc.length };
+    [pkg appendBytes:hdr length:sizeof(hdr)];
+    [pkg appendData:table];
+    [pkg appendData:bc];
+    [pkg appendData:body];
+    os_log(gLog, "IrisXeMTL: %{public}s %{public}@ calls linked functions: %u given with AIR [%{public}@]%{public}s",
+           stage, fnName(fn), n, what, lf ? "" : " (the descriptor has no linked functions)");
+    return pkg;
+}
+
 static uint64_t bufVA(id b, NSUInteger off);
 // v0.48.0: a shader with private arrays: make its scratch buffer and put its address into the code
 static id scratchFor(id dev, uint32_t *code, uint32_t dw, uint32_t privBytes, NSString **msg) {
@@ -301,7 +352,8 @@ static id newRenderPipeline(id dev, id desc, NSError **err) {
         NSString *why = nil;
         XeRenderCompileFn compile = renderCompilerEntry(&why);
         char vlog[512] = "", flog[512] = "";
-        NSData *vb = fnBitcode(vf), *fb = fnBitcode(ff);
+        NSData *vb = withLinkedFunctions(fnBitcode(vf), desc, "vertex", vf);
+        NSData *fb = withLinkedFunctions(fnBitcode(ff), desc, "fragment", ff);   // v0.70.42
         if (!compile) { msg = why ?: @"no compiler"; goto out; }
         if (!vb) { msg = @"the vertex function has no AIR bitcode"; goto out; }
         if (!fb) { msg = ff ? @"the fragment function has no AIR bitcode" : @"render pipelines without a fragment function are not supported yet"; goto out; }

@@ -38,6 +38,8 @@
 #include <llvm/Analysis/LoopInfo.h>           // v0.62.0: unrolling short loops
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/ValueMapper.h>
+#include <llvm/Support/raw_ostream.h>          // v0.70.42: linked function types in messages
+#include <functional>
 #include <llvm-c/BitReader.h>
 #include <llvm/Config/llvm-config.h>        // LLVM_VERSION_MAJOR (plain C defines)
 #include <algorithm>
@@ -73,6 +75,175 @@ static bool callsDiscard(LLVMValueRef entry) {
                 if (cf->getName() == "air.discard_fragment") return true;
     return false;
 }
+// v0.70.42: linked visible functions (issue #8). Tahoe's RenderBox custom effects (loginwindow clock, Spotlight, the
+// emoji picker, SecurityAgent, Safari popovers) are fragment shaders that call "custom_fn.MTL_VISIBLE_FN_REF": a
+// declaration in section "air.externally_defined", named in !air.visible_function_references as the visible function
+// "custom_fn". The app hands that function over separately (MTLLinkedFunctions); the driver then sends a package:
+//   "IXLK" | u32 count | u32 main length | count x { u32 length, u32 name length } | main AIR | count x { name, AIR }
+// Here every extra AIR module is read into the same context, the wanted function (and what it uses) is copied into
+// the shader's module in place of the declaration, and inlineHelpers() puts it inline like any other helper.
+static const uint32_t XE_LINK_MAGIC = 0x4b4c5849u;            // "IXLK" little endian
+struct XeLinkPkg {
+    const char *main = nullptr; size_t mainLen = 0;
+    std::vector<std::pair<const char *, size_t>> extras;
+    std::vector<std::string> names;
+};
+static bool readLinkPkg(const void *bc, size_t len, XeLinkPkg &p) {
+    const uint8_t *b = (const uint8_t *)bc;
+    auto u32 = [&](size_t o) { uint32_t v; memcpy(&v, b + o, 4); return v; };
+    if (len < 12 || u32(0) != XE_LINK_MAGIC) return false;
+    uint32_t n = u32(4);
+    if (n > 64 || 12 + (size_t)n * 8 > len) return false;
+    size_t off = 12 + (size_t)n * 8;
+    p.mainLen = u32(8);
+    if (p.mainLen > len - off) return false;
+    p.main = (const char *)b + off; off += p.mainLen;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t l = u32(12 + i * 8), nl = u32(16 + i * 8);
+        if (nl > len - off) return false;
+        p.names.push_back(std::string((const char *)b + off, nl)); off += nl;
+        if (l > len - off) return false;
+        p.extras.push_back({ (const char *)b + off, l }); off += l;
+    }
+    return true;
+}
+
+// the declarations a module wants filled: declaration -> visible function name
+static void visibleRefs(llvm::Module *M, std::map<llvm::Function *, std::string> &want) {
+    llvm::NamedMDNode *nm = M->getNamedMetadata("air.visible_function_references");
+    if (!nm) return;
+    for (llvm::MDNode *n : nm->operands()) {
+        if (n->getNumOperands() < 3) continue;
+        auto *vm = llvm::dyn_cast_or_null<llvm::ValueAsMetadata>(n->getOperand(1).get());
+        auto *nmS = llvm::dyn_cast_or_null<llvm::MDString>(n->getOperand(2).get());
+        if (!vm || !nmS) continue;
+        if (auto *f = llvm::dyn_cast<llvm::Function>(vm->getValue()->stripPointerCasts()))
+            if (f->isDeclaration()) want[f] = nmS->getString().str();
+    }
+}
+
+static llvm::Function *findVisible(std::vector<llvm::Module *> &X, const std::vector<std::string> &names,
+                                   const std::string &want) {
+    for (llvm::Module *m : X)
+        if (llvm::Function *f = m->getFunction(want)) if (!f->isDeclaration()) return f;
+    // the AIR name may differ from the Metal function name: the only defined, not internal function of the module
+    // whose Metal name is the one wanted
+    for (size_t k = 0; k < X.size(); k++) {
+        if (names[k] != want) continue;
+        llvm::Function *one = nullptr; int count = 0;
+        for (llvm::Function &f : *X[k])
+            if (!f.isDeclaration() && !f.hasLocalLinkage() && !f.getName().starts_with("llvm.")) { one = &f; count++; }
+        if (count == 1) return one;
+    }
+    return nullptr;
+}
+
+// copy what F (another module) uses into M: globals and functions get a counterpart in M (declarations stay
+// declarations, with the same name: air.* intrinsics and further visible references)
+static bool linkVisible(llvm::Module *M, std::vector<llvm::Module *> &X, const std::vector<std::string> &names,
+                        std::string &err) {
+    std::map<llvm::Function *, std::string> want;
+    visibleRefs(M, want);
+    for (int round = 0; round < 8 && !want.empty(); round++) {
+        std::map<llvm::Function *, std::string> next;
+        for (auto &w : want) {
+            llvm::Function *decl = w.first;
+            if (!decl->isDeclaration()) continue;
+            llvm::Function *src = findVisible(X, names, w.second);
+            if (!src) {
+                err = "linked function " + w.second + " not given (";
+                for (size_t k = 0; k < names.size(); k++) err += (k ? ", " : "") + names[k];
+                err += names.empty() ? "none)" : ")";
+                return false;
+            }
+            if (src->getFunctionType() != decl->getFunctionType()) {
+                std::string a, b;
+                llvm::raw_string_ostream sa(a), sb(b);
+                decl->getFunctionType()->print(sa); src->getFunctionType()->print(sb);
+                err = "linked function " + w.second + ": the shader calls it as " + sa.str() + ", it is " + sb.str();
+                return false;
+            }
+            llvm::Module *SM = src->getParent();
+            std::map<llvm::Function *, std::string> srcWant;
+            visibleRefs(SM, srcWant);
+            llvm::ValueToValueMapTy VM;
+            std::vector<std::pair<llvm::Function *, llvm::Function *>> fns;
+            std::vector<std::pair<llvm::GlobalVariable *, llvm::GlobalVariable *>> gvs;
+            VM[src] = decl;
+            fns.push_back({ src, decl });
+            std::vector<llvm::Constant *> scan;
+            std::set<llvm::Value *> seen;
+            auto mapGV = [&](llvm::GlobalValue *g) -> bool {
+                if (VM.count(g)) return true;
+                if (auto *f = llvm::dyn_cast<llvm::Function>(g)) {
+                    if (f->isDeclaration()) {
+                        llvm::Function *nf = M->getFunction(f->getName());
+                        if (nf && nf->getFunctionType() != f->getFunctionType()) {
+                            err = "linked function " + w.second + ": " + f->getName().str() + " has another type in the shader";
+                            return false;
+                        }
+                        if (!nf) {
+                            nf = llvm::Function::Create(f->getFunctionType(), f->getLinkage(), f->getName(), M);
+                            nf->copyAttributesFrom(f);
+                        }
+                        auto it = srcWant.find(f);
+                        if (it != srcWant.end()) next[nf] = it->second;      // a visible function calling another one
+                        VM[f] = nf;
+                        return true;
+                    }
+                    llvm::Function *nf = llvm::Function::Create(f->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                                                "xlk." + f->getName(), M);
+                    nf->copyAttributesFrom(f);
+                    nf->setLinkage(llvm::GlobalValue::InternalLinkage);
+                    VM[f] = nf;
+                    fns.push_back({ f, nf });
+                    return true;
+                }
+                if (auto *gv = llvm::dyn_cast<llvm::GlobalVariable>(g)) {
+                    auto *ng = new llvm::GlobalVariable(*M, gv->getValueType(), gv->isConstant(),
+                                                        gv->hasInitializer() ? llvm::GlobalValue::InternalLinkage : gv->getLinkage(),
+                                                        nullptr, "xlk." + gv->getName(), nullptr, gv->getThreadLocalMode(),
+                                                        gv->getAddressSpace());
+                    ng->copyAttributesFrom(gv);
+                    if (gv->hasInitializer()) ng->setLinkage(llvm::GlobalValue::InternalLinkage);
+                    VM[gv] = ng;
+                    gvs.push_back({ gv, ng });
+                    if (gv->hasInitializer()) scan.push_back(gv->getInitializer());
+                    return true;
+                }
+                err = "linked function " + w.second + ": " + g->getName().str() + " (an alias) is not supported yet";
+                return false;
+            };
+            // everything reachable from the copied functions and globals
+            std::function<bool(llvm::Value *)> visit = [&](llvm::Value *v) -> bool {
+                if (!llvm::isa<llvm::Constant>(v) || !seen.insert(v).second) return true;
+                if (auto *g = llvm::dyn_cast<llvm::GlobalValue>(v)) return mapGV(g);
+                for (llvm::Value *op : llvm::cast<llvm::Constant>(v)->operands()) if (!visit(op)) return false;
+                return true;
+            };
+            for (size_t i = 0; i < fns.size() || !scan.empty(); ) {
+                if (!scan.empty()) { llvm::Constant *c = scan.back(); scan.pop_back(); if (!visit(c)) return false; continue; }
+                llvm::Function *f = fns[i++].first;
+                for (auto &BB : *f) for (auto &I : BB) for (llvm::Value *op : I.operands()) if (!visit(op)) return false;
+            }
+            for (auto &p : fns) {
+                llvm::Function *from = p.first, *to = p.second;
+                auto ai = to->arg_begin();
+                for (llvm::Argument &a : from->args()) { ai->setName(a.getName()); VM[&a] = &*ai++; }
+                llvm::SmallVector<llvm::ReturnInst *, 4> rets;
+                llvm::CloneFunctionInto(to, from, VM, llvm::CloneFunctionChangeType::DifferentModule, rets);
+                if (to == decl) { to->setSection(""); to->setLinkage(llvm::GlobalValue::InternalLinkage); }
+            }
+            for (auto &p : gvs)
+                if (p.first->hasInitializer()) p.second->setInitializer(llvm::MapValue(p.first->getInitializer(), VM));
+        }
+        want = next;
+    }
+    for (auto &w : want)
+        if (w.first->isDeclaration()) { err = "linked function " + w.second + ": too deeply nested"; return false; }
+    return true;
+}
+
 class Compiler {
 public:
     std::vector<Inst> code;
@@ -4544,11 +4715,32 @@ static int compileRenderOnce(const void *bitcode, size_t len, const char *functi
     Compiler c;
     c.spillMode = spillReserve != 0; c.spillReserve = spillReserve; c.loopHint = loopHints;
     c.ctx = LLVMContextCreate();
+    XeLinkPkg pkg;                                        // v0.70.42: the shader + its linked functions
+    bool linked = readLinkPkg(bitcode, len, pkg);
+    if (linked) { bitcode = pkg.main; len = pkg.mainLen; }
+    std::vector<LLVMMemoryBufferRef> xbufs;
+    std::vector<LLVMModuleRef> xmods;
     LLVMMemoryBufferRef buf = LLVMCreateMemoryBufferWithMemoryRange((const char *)bitcode, len, "air", 0);
     int rc = 0;
+    std::string linkErr;
     if (LLVMParseBitcodeInContext2(c.ctx, buf, &c.mod) || !c.mod) {
         if (log) snprintf(log, logLen, "could not read the AIR bitcode (%zu bytes)", len);
         rc = -1;
+    } else if (linked && ([&]() -> bool {
+        std::vector<llvm::Module *> X;
+        for (size_t k = 0; k < pkg.extras.size(); k++) {
+            LLVMMemoryBufferRef xb = LLVMCreateMemoryBufferWithMemoryRange(pkg.extras[k].first, pkg.extras[k].second, "airlink", 0);
+            LLVMModuleRef xm = nullptr;
+            xbufs.push_back(xb);
+            if (LLVMParseBitcodeInContext2(c.ctx, xb, &xm) || !xm) { linkErr = "could not read the AIR of linked function " + pkg.names[k]; return false; }
+            xmods.push_back(xm);
+            X.push_back(llvm::unwrap(xm));
+        }
+        return linkVisible(llvm::unwrap(c.mod), X, pkg.names, linkErr);
+    }()) == false) {
+        if (log) snprintf(log, logLen, "%s", linkErr.c_str());
+        rc = -5;
+        LLVMDisposeModule(c.mod);
     } else {
         LLVMValueRef fn = LLVMGetNamedFunction(c.mod, function);
         if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); splitSincos(fn); foldConstants(fn); if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOUNROLL")) unrollShortLoops(fn); if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOHOIST") && !c.spillMode && spills.empty() && !pressureTarget && !callsDiscard(fn)) hoistConstLoads(fn);   /* v0.62.2: not when spilling (white window outlines) */ if (getenv("XEC_NOSINK") == nullptr) { sinkAcrossBlocks(fn); sinkSamples(fn); } if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOGROUP") && ((!c.spillMode && spills.empty() && !pressureTarget) || getenv("XEC_GROUPSPILL"))) groupReads(fn);   /* v0.61.1: not when spilling (the spill code then lost a sample's value: white window edges) */ if (getenv("XEC_DUMPIR")) LLVMPrintModuleToFile(c.mod, getenv("XEC_DUMPIR"), nullptr);
@@ -4597,6 +4789,8 @@ static int compileRenderOnce(const void *bitcode, size_t len, const char *functi
         }
         LLVMDisposeModule(c.mod);
     }
+    for (LLVMModuleRef m : xmods) LLVMDisposeModule(m);
+    for (LLVMMemoryBufferRef b : xbufs) LLVMDisposeMemoryBuffer(b);
     LLVMDisposeMemoryBuffer(buf);
     LLVMContextDispose(c.ctx);
     return rc;
