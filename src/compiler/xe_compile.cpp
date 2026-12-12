@@ -38,6 +38,7 @@
 #include <llvm/Analysis/LoopInfo.h>           // v0.62.0: unrolling short loops
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/ValueMapper.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/Support/raw_ostream.h>          // v0.70.42: linked function types in messages
 #include <functional>
 #include <llvm-c/BitReader.h>
@@ -242,6 +243,81 @@ static bool linkVisible(llvm::Module *M, std::vector<llvm::Module *> &X, const s
     for (auto &w : want)
         if (w.first->isDeclaration()) { err = "linked function " + w.second + ": too deeply nested"; return false; }
     return true;
+}
+
+// v0.70.43: local arrays (alloca) that hold a pointer. RenderBox's custom_fn (issue #8: Safari popovers,
+// SecurityAgent, the emoji picker, widgets) puts its arguments into a local RB::Layer { texture, float2[5] } and stores
+// the texture's address in it; the address is never read back from there (the texture argument is used directly).
+// Local memory only takes 8 / 16 / 32-bit values, so such a store failed the whole shader. Here, before code is made:
+//  - a store of a pointer (or other 64-bit value) at a fixed place that no load reads is removed;
+//  - a load of exactly such a place, with one store there that comes first (dominates it) and nothing else that could
+//    write there (a store at an unknown place), gets the stored value directly; the store is then removed.
+// Anything the alloca is used for that is not understood (a call, its address stored somewhere) leaves it unchanged.
+static void simplifyAllocas(LLVMValueRef entry) {
+    llvm::Function *F = llvm::unwrap<llvm::Function>(entry);
+    if (!F || F->isDeclaration()) return;
+    const llvm::DataLayout &DL = F->getParent()->getDataLayout();
+    std::vector<llvm::AllocaInst *> allocas;
+    for (llvm::Instruction &I : F->getEntryBlock()) if (auto *a = llvm::dyn_cast<llvm::AllocaInst>(&I)) allocas.push_back(a);
+    if (allocas.empty()) return;
+    llvm::DominatorTree DT(*F);
+    for (llvm::AllocaInst *A : allocas) {
+        struct Acc { llvm::Instruction *I; int64_t off; bool known; uint64_t size; };
+        std::vector<Acc> loads, stores;
+        bool ok = true;
+        std::vector<std::pair<llvm::Value *, std::pair<int64_t, bool>>> work{ { A, { 0, true } } };
+        while (!work.empty() && ok) {
+            auto [p, o] = work.back();
+            work.pop_back();
+            for (llvm::User *U : p->users()) {
+                if (auto *g = llvm::dyn_cast<llvm::GetElementPtrInst>(U)) {
+                    llvm::APInt ap(64, 0);
+                    bool k = o.second && g->accumulateConstantOffset(DL, ap);
+                    work.push_back({ g, { k ? o.first + ap.getSExtValue() : 0, k } });
+                } else if (auto *b = llvm::dyn_cast<llvm::BitCastInst>(U)) {
+                    work.push_back({ b, o });
+                } else if (auto *l = llvm::dyn_cast<llvm::LoadInst>(U)) {
+                    loads.push_back({ l, o.first, o.second, DL.getTypeStoreSize(l->getType()).getFixedValue() });
+                } else if (auto *s = llvm::dyn_cast<llvm::StoreInst>(U)) {
+                    if (s->getValueOperand() == p) { ok = false; break; }          // its address is stored: escapes
+                    stores.push_back({ s, o.first, o.second,
+                                       DL.getTypeStoreSize(s->getValueOperand()->getType()).getFixedValue() });
+                } else if (auto *ii = llvm::dyn_cast<llvm::IntrinsicInst>(U)) {
+                    if (!ii->isLifetimeStartOrEnd()) { ok = false; break; }
+                } else { ok = false; break; }
+            }
+        }
+        if (!ok) continue;
+        auto overlaps = [](const Acc &a, const Acc &b) {
+            return !a.known || !b.known || (a.off < b.off + (int64_t)b.size && b.off < a.off + (int64_t)a.size);
+        };
+        bool unknownStore = false;
+        for (const Acc &s : stores) if (!s.known) unknownStore = true;
+        std::vector<llvm::Instruction *> dead;
+        for (const Acc &s : stores) {
+            llvm::Type *vt = llvm::cast<llvm::StoreInst>(s.I)->getValueOperand()->getType();
+            if (!s.known || !(vt->isPointerTy() || s.size == 8)) continue;          // only what local memory can't take
+            std::vector<llvm::LoadInst *> readers;
+            bool exact = true;
+            for (const Acc &l : loads) {
+                if (!overlaps(s, l)) continue;
+                if (!l.known || l.off != s.off || l.size != s.size || l.I->getType() != vt) exact = false;
+                readers.push_back(llvm::cast<llvm::LoadInst>(l.I));
+            }
+            if (readers.empty()) { dead.push_back(s.I); continue; }             // never read: just drop it
+            if (!exact || unknownStore) continue;
+            int others = 0;
+            for (const Acc &t : stores) if (t.I != s.I && overlaps(s, t)) others++;
+            if (others) continue;
+            bool dom = true;
+            for (llvm::LoadInst *l : readers) if (!DT.dominates(s.I, l)) dom = false;
+            if (!dom) continue;
+            llvm::Value *v = llvm::cast<llvm::StoreInst>(s.I)->getValueOperand();
+            for (llvm::LoadInst *l : readers) { l->replaceAllUsesWith(v); l->eraseFromParent(); }
+            dead.push_back(s.I);
+        }
+        for (llvm::Instruction *i : dead) i->eraseFromParent();
+    }
 }
 
 class Compiler {
@@ -4658,7 +4734,7 @@ static int compileComputeOnce(const void *bitcode, size_t len, const char *funct
         rc = -1;
     } else {
         LLVMValueRef fn = LLVMGetNamedFunction(c.mod, function);
-        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); splitSincos(fn); foldConstants(fn); }     // v0.51.2, v0.51.5
+        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); simplifyAllocas(fn); splitSincos(fn); foldConstants(fn); }     // v0.51.2, v0.51.5
         if (fn && !LLVMIsDeclaration(fn) && getenv("XEC_SPILLTEST") && getenv("XEC_SPILLIR"))
             pressureSpill(fn, (unsigned)atoi(getenv("XEC_SPILLIR")), 400);              // test only
         if (!fn || LLVMIsDeclaration(fn)) {
@@ -4743,7 +4819,7 @@ static int compileRenderOnce(const void *bitcode, size_t len, const char *functi
         LLVMDisposeModule(c.mod);
     } else {
         LLVMValueRef fn = LLVMGetNamedFunction(c.mod, function);
-        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); splitSincos(fn); foldConstants(fn); if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOUNROLL")) unrollShortLoops(fn); if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOHOIST") && !c.spillMode && spills.empty() && !pressureTarget && !callsDiscard(fn)) hoistConstLoads(fn);   /* v0.62.2: not when spilling (white window outlines) */ if (getenv("XEC_NOSINK") == nullptr) { sinkAcrossBlocks(fn); sinkSamples(fn); } if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOGROUP") && ((!c.spillMode && spills.empty() && !pressureTarget) || getenv("XEC_GROUPSPILL"))) groupReads(fn);   /* v0.61.1: not when spilling (the spill code then lost a sample's value: white window edges) */ if (getenv("XEC_DUMPIR")) LLVMPrintModuleToFile(c.mod, getenv("XEC_DUMPIR"), nullptr);
+        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); simplifyAllocas(fn); splitSincos(fn); foldConstants(fn); if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOUNROLL")) unrollShortLoops(fn); if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOHOIST") && !c.spillMode && spills.empty() && !pressureTarget && !callsDiscard(fn)) hoistConstLoads(fn);   /* v0.62.2: not when spilling (white window outlines) */ if (getenv("XEC_NOSINK") == nullptr) { sinkAcrossBlocks(fn); sinkSamples(fn); } if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOGROUP") && ((!c.spillMode && spills.empty() && !pressureTarget) || getenv("XEC_GROUPSPILL"))) groupReads(fn);   /* v0.61.1: not when spilling (the spill code then lost a sample's value: white window edges) */ if (getenv("XEC_DUMPIR")) LLVMPrintModuleToFile(c.mod, getenv("XEC_DUMPIR"), nullptr);
             if (getenv("XEC_STATS") && spills.empty()) maxLiveStats(fn);
             c.origIdx = numberInstructions(fn);
             if (!spills.empty()) applySpills(fn, c.origIdx, spills);
