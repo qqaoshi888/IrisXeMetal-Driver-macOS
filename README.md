@@ -8,7 +8,7 @@ What is left and how to help: [ROADMAP.md](ROADMAP.md) · [CONTRIBUTING.md](CONT
 
 ## Progress
 
-Rough estimates, updated with each build (v0.70.43):
+Rough estimates, updated with each build (v0.70.44):
 
 ```
 Display (panel, HiDPI, EDID)       ████████████████████ 100%
@@ -36,7 +36,7 @@ Full acceleration overall          ███████████████
 - 🚧 HEVC and VP9 video decoding, and less CPU use while decoding. HEVC step 1 (v0.70.32): `sudo sysctl debug.irisxe_hevc=1` offers HEVC and records the commands for the Gen12 translator; nothing runs on the GPU yet
 - 🚧 Opening the lid does not wake the laptop (press a key or the trackpad); needs an OpenCore ACPI patch, not the GPU driver
 - 🚧 Metal for every app (today only the desktop, wallpapers and listed apps use the GPU)
-- 🚧 macOS 26 Tahoe (issue #8): GPU desktop works; Liquid Glass backgrounds (Dock, sidebars) are being fixed (v0.70.40: mip levels fixed in IrisXeCore; v0.70.41: glass shaders without the constant-hoisting speed-up, no more specks; depth / stencil only pipelines; v0.70.42: linked functions (`custom_fn`) for RenderBox custom effects: login clock, Spotlight, emoji picker, Safari popovers; v0.70.43: their local arrays that hold a texture address)
+- 🚧 macOS 26 Tahoe (issue #8): GPU desktop works; Liquid Glass backgrounds (Dock, sidebars) are being fixed (v0.70.40: mip levels fixed in IrisXeCore; v0.70.41: glass shaders without the constant-hoisting speed-up, no more specks; depth / stencil only pipelines; v0.70.42: linked functions (`custom_fn`) for RenderBox custom effects: login clock, Spotlight, emoji picker, Safari popovers; v0.70.43: their local arrays that hold a texture address; v0.70.44: such arrays kept in registers)
 
 ## How it works
 

@@ -317,6 +317,28 @@ static void simplifyAllocas(LLVMValueRef entry) {
             dead.push_back(s.I);
         }
         for (llvm::Instruction *i : dead) i->eraseFromParent();
+        // v0.70.44: nothing left that reads or writes it (only lifetime markers): the local array is gone
+        bool used = false;
+        std::vector<llvm::Value *> chk{ A };
+        std::vector<llvm::Instruction *> markers;
+        while (!chk.empty() && !used) {
+            llvm::Value *v = chk.back(); chk.pop_back();
+            for (llvm::User *U : v->users()) {
+                if (llvm::isa<llvm::GetElementPtrInst>(U) || llvm::isa<llvm::BitCastInst>(U)) chk.push_back(U);
+                else if (auto *ii = llvm::dyn_cast<llvm::IntrinsicInst>(U); ii && ii->isLifetimeStartOrEnd()) markers.push_back(ii);
+                else used = true;
+            }
+        }
+        if (!used) {
+            for (llvm::Instruction *m : markers) m->eraseFromParent();
+            std::function<void(llvm::Instruction *)> drop = [&](llvm::Instruction *i) {
+                std::vector<llvm::Instruction *> us;
+                for (llvm::User *U : i->users()) us.push_back(llvm::cast<llvm::Instruction>(U));
+                for (llvm::Instruction *u : us) drop(u);
+                i->eraseFromParent();
+            };
+            drop(A);
+        }
     }
 }
 
@@ -4819,7 +4841,7 @@ static int compileRenderOnce(const void *bitcode, size_t len, const char *functi
         LLVMDisposeModule(c.mod);
     } else {
         LLVMValueRef fn = LLVMGetNamedFunction(c.mod, function);
-        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); simplifyAllocas(fn); splitSincos(fn); foldConstants(fn); if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOUNROLL")) unrollShortLoops(fn); if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOHOIST") && !c.spillMode && spills.empty() && !pressureTarget && !callsDiscard(fn)) hoistConstLoads(fn);   /* v0.62.2: not when spilling (white window outlines) */ if (getenv("XEC_NOSINK") == nullptr) { sinkAcrossBlocks(fn); sinkSamples(fn); } if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOGROUP") && ((!c.spillMode && spills.empty() && !pressureTarget) || getenv("XEC_GROUPSPILL"))) groupReads(fn);   /* v0.61.1: not when spilling (the spill code then lost a sample's value: white window edges) */ if (getenv("XEC_DUMPIR")) LLVMPrintModuleToFile(c.mod, getenv("XEC_DUMPIR"), nullptr);
+        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); simplifyAllocas(fn); splitSincos(fn); foldConstants(fn); if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOUNROLL")) unrollShortLoops(fn); simplifyAllocas(fn);   /* v0.70.44: again, the unrolled loop now stores at fixed places */ if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOHOIST") && !c.spillMode && spills.empty() && !pressureTarget && !callsDiscard(fn)) hoistConstLoads(fn);   /* v0.62.2: not when spilling (white window outlines) */ if (getenv("XEC_NOSINK") == nullptr) { sinkAcrossBlocks(fn); sinkSamples(fn); } if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOGROUP") && ((!c.spillMode && spills.empty() && !pressureTarget) || getenv("XEC_GROUPSPILL"))) groupReads(fn);   /* v0.61.1: not when spilling (the spill code then lost a sample's value: white window edges) */ if (getenv("XEC_DUMPIR")) LLVMPrintModuleToFile(c.mod, getenv("XEC_DUMPIR"), nullptr);
             if (getenv("XEC_STATS") && spills.empty()) maxLiveStats(fn);
             c.origIdx = numberInstructions(fn);
             if (!spills.empty()) applySpills(fn, c.origIdx, spills);
