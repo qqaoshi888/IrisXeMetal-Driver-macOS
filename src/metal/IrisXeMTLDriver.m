@@ -384,24 +384,62 @@ static bool isTestTool(void) {
 // which one draws something wrong): nosb (reads overlapped), nogroup (samples grouped), nohoist (constants read once at
 // the start), nopack (half vectors in one read), nounroll (short loops unrolled), noblock (constants read in blocks).
 // Returns a number that changes with the switches (part of the shader cache key).
+// Shared IORegistry string reader on IrisXeAccelerator (readable inside app sandboxes).
+static bool regCopyString(CFStringRef key, char *out, size_t outLen) {
+    if (!key || !out || !outLen) return false;
+    out[0] = 0;
+    void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_NOLOAD);
+    if (!h) h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+    if (!h) return false;
+    CFMutableDictionaryRef (*match)(const char *) = (CFMutableDictionaryRef (*)(const char *))dlsym(h, "IOServiceMatching");
+    uint32_t (*get)(mach_port_t, CFDictionaryRef) = (uint32_t (*)(mach_port_t, CFDictionaryRef))dlsym(h, "IOServiceGetMatchingService");
+    CFTypeRef (*prop)(uint32_t, CFStringRef, CFAllocatorRef, uint32_t) =
+        (CFTypeRef (*)(uint32_t, CFStringRef, CFAllocatorRef, uint32_t))dlsym(h, "IORegistryEntryCreateCFProperty");
+    kern_return_t (*rel)(uint32_t) = (kern_return_t (*)(uint32_t))dlsym(h, "IOObjectRelease");
+    if (!match || !get || !prop || !rel) return false;
+    CFMutableDictionaryRef m = match("IrisXeAccelerator");
+    uint32_t svc = m ? get(0, m) : 0;
+    if (!svc) return false;
+    bool ok = false;
+    CFTypeRef v = prop(svc, key, kCFAllocatorDefault, 0);
+    if (v && CFGetTypeID(v) == CFStringGetTypeID())
+        ok = CFStringGetCString((CFStringRef)v, out, (CFIndex)outLen, kCFStringEncodingUTF8) && out[0] != 0;
+    if (v) CFRelease(v);
+    rel(svc);
+    return ok;
+}
 static uint64_t xeCompilerSwitches(void) {
     static uint64_t sw;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        FILE *f = fopen("/Library/Preferences/irisxe-overlap", "r");
-        if (f) { char b[16] = {}; if (fgets(b, sizeof(b), f) && !strncmp(b, "off", 3)) { setenv("XEC_NOOVERLAP", "1", 1); sw |= 1; } fclose(f); }
         static const char *const words[] = { "nosb", "nogroup", "nohoist", "nopack", "nounroll", "noblock", "novmask" };
         static const char *const envs[] = { "XEC_NOSB", "XEC_NOGROUP", "XEC_NOHOIST", "XEC_NOPACK", "XEC_NOUNROLL", "XEC_NOBLOCK", "XEC_NOVMASK" };
-        f = fopen("/Library/Preferences/irisxe-compiler", "r");
-        if (f) {
-            char b[256] = {};
-            size_t n = fread(b, 1, sizeof(b) - 1, f);
-            fclose(f);
-            b[n] = 0;
+        char b[256] = {};
+        const char *src = "default";
+        if (regCopyString(CFSTR("IrisXe-Compiler"), b, sizeof(b))) {
+            src = "ioreg";
+            if (strstr(b, "nooverlap")) { setenv("XEC_NOOVERLAP", "1", 1); sw |= 1; }
             for (unsigned k = 0; k < sizeof(words) / sizeof(words[0]); k++)
                 if (strstr(b, words[k])) { setenv(envs[k], "1", 1); sw |= 2ull << k; }
+        } else {
+            FILE *f = fopen("/Library/Preferences/irisxe-overlap", "r");
+            if (f) {
+                char ob[16] = {};
+                if (fgets(ob, sizeof(ob), f) && !strncmp(ob, "off", 3)) { setenv("XEC_NOOVERLAP", "1", 1); sw |= 1; src = "file"; }
+                fclose(f);
+            }
+            f = fopen("/Library/Preferences/irisxe-compiler", "r");
+            if (f) {
+                size_t n = fread(b, 1, sizeof(b) - 1, f);
+                fclose(f);
+                b[n] = 0;
+                src = "file";
+                if (strstr(b, "nooverlap")) { setenv("XEC_NOOVERLAP", "1", 1); sw |= 1; }
+                for (unsigned k = 0; k < sizeof(words) / sizeof(words[0]); k++)
+                    if (strstr(b, words[k])) { setenv(envs[k], "1", 1); sw |= 2ull << k; }
+            }
         }
-        os_log(gLog, "IrisXeMTL: shader compiler switches 0x%llx", (unsigned long long)sw);
+        os_log(gLog, "IrisXeMTL: shader compiler switches 0x%llx (%{public}s)", (unsigned long long)sw, src);
     });
     return sw;
 }
@@ -1032,31 +1070,12 @@ static int gListSource;                                  // 0 none, 1 file, 2 bu
 // apps, which cannot open /Library/Preferences/irisxe-apps (apps test, 24 Nov 2026: every app "device hidden")
 // v0.68.23: one of the accelerator's app lists (IrisXe-Apps / IrisXe-NoApps); "*" matches every program
 static bool regListed(CFStringRef key, const char *p, bool star) {
-    void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_NOLOAD);
-    if (!h) h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
-    if (!h || !p) return false;
-    CFMutableDictionaryRef (*match)(const char *) = (CFMutableDictionaryRef (*)(const char *))dlsym(h, "IOServiceMatching");
-    uint32_t (*get)(mach_port_t, CFDictionaryRef) = (uint32_t (*)(mach_port_t, CFDictionaryRef))dlsym(h, "IOServiceGetMatchingService");
-    CFTypeRef (*prop)(uint32_t, CFStringRef, CFAllocatorRef, uint32_t) =
-        (CFTypeRef (*)(uint32_t, CFStringRef, CFAllocatorRef, uint32_t))dlsym(h, "IORegistryEntryCreateCFProperty");
-    kern_return_t (*rel)(uint32_t) = (kern_return_t (*)(uint32_t))dlsym(h, "IOObjectRelease");
-    if (!match || !get || !prop || !rel) return false;
-    CFMutableDictionaryRef m = match("IrisXeAccelerator");
-    uint32_t svc = m ? get(0, m) : 0;
-    if (!svc) return false;
-    bool hit = false;
-    CFTypeRef v = prop(svc, key, kCFAllocatorDefault, 0);
-    if (v && CFGetTypeID(v) == CFStringGetTypeID()) {
-        char list[512] = {0};
-        if (CFStringGetCString((CFStringRef)v, list, sizeof(list), kCFStringEncodingUTF8)) {
-            char *save = NULL;
-            for (char *t = strtok_r(list, " \t", &save); t && !hit; t = strtok_r(NULL, " \t", &save))
-                if ((star && !strcmp(t, "*")) || !strcmp(t, p)) hit = true;
-        }
-    }
-    if (v) CFRelease(v);
-    rel(svc);
-    return hit;
+    char list[512] = {0};
+    if (!p || !regCopyString(key, list, sizeof(list))) return false;
+    char *save = NULL;
+    for (char *t = strtok_r(list, " \t", &save); t; t = strtok_r(NULL, " \t", &save))
+        if ((star && !strcmp(t, "*")) || !strcmp(t, p)) return true;
+    return false;
 }
 // program names with spaces ("System Settings", "QuickTime Player") are listed with '_' for the space
 static bool regListedName(CFStringRef key, const char *p, bool star) {

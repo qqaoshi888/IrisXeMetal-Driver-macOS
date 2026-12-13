@@ -258,8 +258,12 @@ void IrisXeFB::readFirmwareLink() {
     }
     char rep[300];
     if (okBw && okLc && (lanes == 1 || lanes == 2 || lanes == 4) && (stdBw || rsValid)) {
+        UInt32 stdKHz = stdBw ? (UInt32)bw * 27000 : 0;
+        UInt32 ilrKHz = (rsValid && okTab && rateKHz) ? rateKHz / 10 : 0;
         fwLinkBw = stdBw ? bw : 0; fwRateSel = stdBw ? 0 : rs; fwLanes = lanes; fwEnhanced = (lc & 0x80) != 0;
-        fwLinkKHz = stdBw ? (UInt32)bw * 27000 : rateKHz / 10;   // v0.70.32: 0x0A -> 270000; table 4.32 Gbps -> 432000
+        fwLinkKHz = stdBw ? stdKHz : ilrKHz;   // v0.70.32: 0x0A -> 270000; table 4.32 Gbps -> 432000
+        fwAltLinkKHz = (stdBw && ilrKHz && ilrKHz != fwLinkKHz) ? ilrKHz : 0;
+        fwAltRateSel = fwAltLinkKHz ? rs : 0;
         fwLinkRead = true;
         snprintf(rep, sizeof(rep), "from firmware: %s 0x%02x%s, %u lanes, enhanced framing %s | DDI_BUF_CTL width %u lanes | "
                  "DPCD 0x100=%02x 0x101=%02x 0x115=%02x | panel rates (Gbps): %s",
@@ -743,6 +747,24 @@ void IrisXeFB::snapshotDisplay(const char *regsKey, const char *phyKey, bool wit
 // This Xiaomi (Ubuntu i915 dump, 7 Dec): LINK_M 329184, LINK_N 524288, link 432000 kHz -> 271240 kHz, 2720 x 1662 ->
 // 60.00 Hz = EDID. Panels whose first EDID timing is NOT the mode the firmware chose (high refresh panels: 60 Hz first
 // timing with 120/144/165 Hz running, or the other way round) were told the wrong refresh rate before.
+bool IrisXeFB::edidMatchesRefresh(UInt32 actW, UInt32 actH, UInt64 mHz) const {
+    if (edidLen < 128) return false;
+    for (int i = 0; i < 4; i++) {
+        const UInt8 *d = edid + 54 + i * 18;
+        UInt32 pclk10k = (UInt32)(d[0] | (d[1] << 8));
+        if (!pclk10k) continue;
+        UInt32 w  = d[2] | ((d[4] & 0xF0) << 4);
+        UInt32 hb = d[3] | ((d[4] & 0x0F) << 8);
+        UInt32 h  = d[5] | ((d[7] & 0xF0) << 4);
+        UInt32 vb = d[6] | ((d[7] & 0x0F) << 8);
+        if (w != actW || h != actH || !hb || !vb) continue;
+        UInt64 edidMHz = (UInt64)pclk10k * 10000000ULL / ((UInt64)(w + hb) * (h + vb));
+        UInt64 diff = mHz > edidMHz ? mHz - edidMHz : edidMHz - mHz;
+        if (diff * 100 <= edidMHz) return true;
+    }
+    return false;
+}
+
 bool IrisXeFB::hardwareTiming(IODetailedTimingInformationV2 *t, char *why, size_t whyLen) {
     if (!mmio) { snprintf(why, whyLen, "no registers"); return false; }
     UInt32 ht = readReg(0x60000), hs = readReg(0x60008), vt = readReg(0x6000C), vs = readReg(0x60014);
@@ -757,8 +779,24 @@ bool IrisXeFB::hardwareTiming(IODetailedTimingInformationV2 *t, char *why, size_
         snprintf(why, whyLen, "registers %ux%u total %ux%u do not match the screen %ux%u", hAct, vAct, hTot, vTot, width, height);
         return false;
     }
-    UInt64 pclk = (UInt64)lm * fwLinkKHz * 1000ULL / ln;          // Hz
+    UInt32 timingKHz = fwLinkKHz;
+    UInt64 pclk = (UInt64)lm * timingKHz * 1000ULL / ln;          // Hz
     UInt64 mHz = pclk * 1000ULL / ((UInt64)hTot * vTot);
+    bool usedAlt = false;
+    // When DPCD 0x100 (standard rate) and DPCD 0x115 (non-zero eDP 1.4 rate-select) disagree,
+    // pick the rate-select clock for timing calculation only if the primary clock matches no
+    // EDID timing for this panel size and the rate-select clock does. Firmware link training
+    // stays untouched.
+    if (fwAltLinkKHz && fwAltRateSel && !edidMatchesRefresh(hAct, vAct, mHz)) {
+        UInt64 altPclk = (UInt64)lm * fwAltLinkKHz * 1000ULL / ln;
+        UInt64 altMHz = altPclk * 1000ULL / ((UInt64)hTot * vTot);
+        if (altMHz >= 23000 && altMHz <= 360000 && edidMatchesRefresh(hAct, vAct, altMHz)) {
+            timingKHz = fwAltLinkKHz;
+            pclk = altPclk;
+            mHz = altMHz;
+            usedAlt = true;
+        }
+    }
     if (mHz < 23000 || mHz > 360000) { snprintf(why, whyLen, "odd refresh %llu mHz", mHz); return false; }
     bzero(t, sizeof(*t));
     t->pixelClock = pclk;
@@ -768,8 +806,13 @@ bool IrisXeFB::hardwareTiming(IODetailedTimingInformationV2 *t, char *why, size_
     t->horizontalSyncOffset = hsOK ? hsS - hAct : 48;  t->horizontalSyncPulseWidth = hsOK ? hsE - hsS : 32;
     t->verticalSyncOffset   = vsOK ? vsS - vAct : 3;   t->verticalSyncPulseWidth   = vsOK ? vsE - vsS : 6;
     t->horizontalSyncConfig = kIOSyncPositivePolarity; t->verticalSyncConfig = kIOSyncPositivePolarity;
-    snprintf(why, whyLen, "%llu.%02llu Hz from the registers (pixel clock %llu kHz, total %ux%u, link %u kHz)",
-             mHz / 1000, mHz / 10 % 100, pclk / 1000, hTot, vTot, fwLinkKHz);
+    if (usedAlt) {
+        snprintf(why, whyLen, "%llu.%02llu Hz from the registers (pixel clock %llu kHz, total %ux%u, link %u kHz rate-select, 0x100=%u)",
+                 mHz / 1000, mHz / 10 % 100, pclk / 1000, hTot, vTot, timingKHz, fwLinkKHz);
+    } else {
+        snprintf(why, whyLen, "%llu.%02llu Hz from the registers (pixel clock %llu kHz, total %ux%u, link %u kHz)",
+                 mHz / 1000, mHz / 10 % 100, pclk / 1000, hTot, vTot, timingKHz);
+    }
     return true;
 }
 

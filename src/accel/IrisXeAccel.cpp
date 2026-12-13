@@ -30,6 +30,7 @@ void IrisXeGPUDesktopBoot(IrisXeAccelerator *accel);
 OSDefineMetaClassAndStructors(IrisXeAccelerator, IOGraphicsAccelerator2)
 
 IrisXeAccelerator *IrisXeAccelerator::sInstance = nullptr;
+static char sCompilerSwitches[256] = {0};            // NVRAM irisxe-compiler / sysctl debug.irisxe_compiler
 
 // IOAccelTask is a concrete Apple class; its init is exported, call it directly.
 // Apple's "accelerator is ready for work" switch (exported). Every resource
@@ -123,8 +124,12 @@ bool IrisXeAccelerator::start(IOService *provider) {
     // published when IrisXeCore is there: without it no GPU job can run, and an app given our device would draw
     // nothing (24 Nov 2026: the black screen when IrisXeCore's binary was missing).
     if (findCore()) {
-        static const char *keys[2][2] = { { "irisxe-apps", "IrisXe-Apps" }, { "irisxe-noapps", "IrisXe-NoApps" } };
-        for (int k = 0; k < 2; k++) {
+        static const char *keys[3][2] = {
+            { "irisxe-apps",     "IrisXe-Apps" },
+            { "irisxe-noapps",   "IrisXe-NoApps" },
+            { "irisxe-compiler", "IrisXe-Compiler" }
+        };
+        for (int k = 0; k < 3; k++) {
             IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane);
             if (!opt) break;
             OSObject *o = opt->copyProperty(keys[k][0]);
@@ -136,7 +141,10 @@ bool IrisXeAccelerator::start(IOService *provider) {
                 strlcpy(buf, st->getCStringNoCopy(), sizeof(buf));
             }
             for (char *c = buf; *c; c++) if (*c == ',') *c = ' ';
-            if (buf[0]) setProperty(keys[k][1], buf);
+            if (buf[0]) {
+                setProperty(keys[k][1], buf);
+                if (k == 2) strlcpy(sCompilerSwitches, buf, sizeof(sCompilerSwitches));
+            }
             OSSafeReleaseNULL(o);
             opt->release();
         }
@@ -518,6 +526,24 @@ static int sysctlHevc SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, irisxe_hevc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlHevc, "I",
             "HEVC decoding: 0 not offered, 1 offered + record only (nothing runs on the GPU)");
+// Shader compiler switches exposed on IrisXeAccelerator (IrisXe-Compiler) so sandboxed apps
+// (Safari, Calendar) can read them without hitting /Library/Preferences/irisxe-compiler.
+static int sysctlCompiler SYSCTL_HANDLER_ARGS {
+    char buf[sizeof(sCompilerSwitches)];
+    strlcpy(buf, sCompilerSwitches, sizeof(buf));
+    int err = sysctl_handle_string(oidp, buf, sizeof(buf), req);
+    if (err || !req->newptr) return err;
+    for (char *c = buf; *c; c++) if (*c == ',') *c = ' ';
+    if (!strcmp(buf, "none") || !strcmp(buf, "clear")) buf[0] = 0;
+    strlcpy(sCompilerSwitches, buf, sizeof(sCompilerSwitches));
+    if (IrisXeAccelerator::sInstance) {
+        if (sCompilerSwitches[0]) IrisXeAccelerator::sInstance->setProperty("IrisXe-Compiler", sCompilerSwitches);
+        else IrisXeAccelerator::sInstance->removeProperty("IrisXe-Compiler");
+    }
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, irisxe_compiler, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            sysctlCompiler, "A", "Shader compiler switches for sandboxed apps (IrisXe-Compiler)");
 static bool sSysctlOn;
 void IrisXeRegisterSysctl() {
     if (sSysctlOn) return;
@@ -538,6 +564,7 @@ void IrisXeRegisterSysctl() {
     sysctl_register_oid(&sysctl__debug_irisxe_vcstest);     // v0.67.0
     sysctl_register_oid(&sysctl__debug_irisxe_video);       // v0.69.0
     sysctl_register_oid(&sysctl__debug_irisxe_hevc);        // v0.70.32
+    sysctl_register_oid(&sysctl__debug_irisxe_compiler);
     sSysctlOn = true;
 }
 
