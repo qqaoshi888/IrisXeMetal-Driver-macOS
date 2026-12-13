@@ -47,6 +47,7 @@ typedef struct {
     uint32_t srcSerial;                  // v0.68.45: the render encoder it was last refreshed for (gEncSerial)
     bool tiledColor;             // v0.57.7: a Y-tiled colour texture (test: IRISXE_TILED=1; 2D, one level, own memory)
     uint32_t swz;                // v0.70.37: MTLTextureSwizzleChannels (red | green << 8 | blue << 16 | alpha << 24), 0 = default
+    uint8_t purge;               // v0.70.48: the purgeable state set by the app (0 = never set = non-volatile)
 } XeTex;
 // v0.70.37: texture swizzle (MTLTextureDescriptor.swizzle, views with swizzle). Tahoe's glass (Dock, sidebars) samples
 // its backdrop and divides the colour by its alpha; a backdrop made from an opaque surface has no real alpha and is read
@@ -907,6 +908,15 @@ static void xe_texForward(id self, SEL _cmd, NSInvocation *inv) {
     NSUInteger len = inv.methodSignature.methodReturnLength;
     if (len) { void *zero = calloc(1, len); [inv setReturnValue:zero]; free(zero); }
 }
+// v0.70.48: setPurgeableState: (RenderBox calls it: "MISSING ... returns 0" in Safari and Calendar). Our textures are
+// never discarded, so this only keeps the state the app set and answers the previous one, as Metal does
+// (KeepCurrent 1 = only ask, NonVolatile 2, Volatile 3, Empty 4).
+static NSUInteger xe_texSetPurgeable(id s, SEL c, NSUInteger state) {
+    XeTex *x = tex(s);
+    NSUInteger old = x->purge ? x->purge : 2;
+    if (state >= 2 && state <= 4) x->purge = (uint8_t)state;
+    return old;
+}
 static void addT(Class c, const char *sel, IMP imp, const char *fallback) {
     const char *t = texProtoTypes(sel_registerName(sel));
     if (!class_addMethod(c, sel_registerName(sel), imp, t ? t : fallback))
@@ -956,6 +966,7 @@ static void registerTextureClasses(void) {
              "v88@0:8^v16Q24{?={?=QQQ}{?=QQQ}}32Q80");
         addT(gTexClass, "getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:", (IMP)xe_texGetBytesSlice,
              "v104@0:8^v16Q24Q32{?={?=QQQ}{?=QQQ}}40Q88Q96");
+        addT(gTexClass, "setPurgeableState:", (IMP)xe_texSetPurgeable, "Q24@0:8Q16");   // v0.70.48
         addT(gTexClass, "methodSignatureForSelector:", (IMP)xe_texSig, "@24@0:8:16");
         addT(gTexClass, "forwardInvocation:", (IMP)xe_texForward, "v24@0:8@16");
         class_addProtocol(gTexClass, @protocol(MTLTexture));
