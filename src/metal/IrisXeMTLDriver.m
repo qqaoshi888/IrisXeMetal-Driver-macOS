@@ -414,12 +414,15 @@ static uint64_t xeCompilerSwitches(void) {
     dispatch_once(&once, ^{
         static const char *const words[] = { "nosb", "nogroup", "nohoist", "nopack", "nounroll", "noblock", "novmask" };
         // v0.70.46: "trace" (bit 0x100) is not a compiler switch: it logs this app's render work (IrisXeMTLRender.inc)
+        // v0.70.47: "dump" (0x200) saves the app's render targets after each pass, "flipface" (0x400) swaps front / back
         static const char *const envs[] = { "XEC_NOSB", "XEC_NOGROUP", "XEC_NOHOIST", "XEC_NOPACK", "XEC_NOUNROLL", "XEC_NOBLOCK", "XEC_NOVMASK" };
         char b[256] = {};
         const char *src = "default";
         if (regCopyString(CFSTR("IrisXe-Compiler"), b, sizeof(b))) {
             src = "ioreg";
             if (strstr(b, "trace")) sw |= 0x100;
+            if (strstr(b, "dump")) sw |= 0x200;
+            if (strstr(b, "flipface")) sw |= 0x400;
             if (strstr(b, "nooverlap")) { setenv("XEC_NOOVERLAP", "1", 1); sw |= 1; }
             for (unsigned k = 0; k < sizeof(words) / sizeof(words[0]); k++)
                 if (strstr(b, words[k])) { setenv(envs[k], "1", 1); sw |= 2ull << k; }
@@ -437,6 +440,8 @@ static uint64_t xeCompilerSwitches(void) {
                 b[n] = 0;
                 src = "file";
                 if (strstr(b, "trace")) sw |= 0x100;
+                if (strstr(b, "dump")) sw |= 0x200;
+                if (strstr(b, "flipface")) sw |= 0x400;
                 if (strstr(b, "nooverlap")) { setenv("XEC_NOOVERLAP", "1", 1); sw |= 1; }
                 for (unsigned k = 0; k < sizeof(words) / sizeof(words[0]); k++)
                     if (strstr(b, words[k])) { setenv(envs[k], "1", 1); sw |= 2ull << k; }

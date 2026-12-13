@@ -708,8 +708,9 @@ static id xe_renderCommandEncoder(id self, SEL _cmd, id pass) {
             }
         }
     }
-    if (traceOn()) {                                                        // v0.70.46
+    if (traceOn() || (xeCompilerSwitches() & 0x200))
         st->tracePass = __atomic_add_fetch(&gTracePasses, 1, __ATOMIC_RELAXED);
+    if (traceOn()) {                                                        // v0.70.46
         for (unsigned k = 0; k < XE_DRAW_MAX_RT; k++) {
             id ca = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(cas, sel_registerName("objectAtIndexedSubscript:"), k);
             id t = ca ? ((id (*)(id, SEL))objc_msgSend)(ca, sel_registerName("texture")) : nil;
@@ -1296,6 +1297,7 @@ static void drawWith(id cb, XeRState *st, NSUInteger prim, NSUInteger start, NSU
         d->cull = st->cull == MTLCullModeFront ? 2 : st->cull == MTLCullModeBack ? 3 : 1;
         // both mean the order as seen on screen (anv maps Vulkan's front face the same way)
         d->frontCCW = st->winding == MTLWindingCounterClockwise ? 1 : 0;
+        if (xeCompilerSwitches() & 0x400) d->frontCCW ^= 1;      // v0.70.47 test "flipface": front and back swapped
         d->fillLines = st->fill == MTLTriangleFillModeLines;
         d->topology = topo[prim];
         d->vertexStart = (uint32_t)start; d->vertexCount = (uint32_t)count;
@@ -1535,6 +1537,51 @@ static void xe_rSetColorStore(id self, SEL _cmd, NSUInteger store, NSUInteger id
     if (store == 2 || store == 3) st->resolveOn |= 1u << idx; else st->resolveOn &= ~(1u << idx);
 }
 static void xe_rStoreNop(id self, SEL _cmd, NSUInteger store) { }
+// ---- v0.70.47: "dump" (IrisXe-Compiler word, with "trace"): after each render pass of the app, its colour attachments
+// are saved as raw files once the GPU has finished: <app's temporary folder>/irisxe-dump/NN-passP-rtK-fPF-WxH.raw
+// (sandboxed apps may write there; the log names the folder). 32 files at most per process; only the small render
+// targets of shapes and effects (formats R16Float, RG16Float, RGBA16Float, RGBA8 / BGRA8 / 10-bit).
+static int gDumpFiles;
+static NSUInteger dumpBpp(NSUInteger pf) {
+    switch (pf) {
+    case 25: return 2;                                                  // R16Float
+    case 65: case 70: case 71: case 80: case 81: case 90: case 94: return 4;   // RG16Float, RGBA8, BGRA8, 10-bit
+    case 115: return 8;                                                 // RGBA16Float
+    default: return 0;
+    }
+}
+static void dumpPass(id enc, XeRState *st) {
+    if (!(xeCompilerSwitches() & 0x200) || gDumpFiles >= 32) return;
+    id cb = ((id (*)(id, SEL))objc_msgSend)(enc, sel_registerName("commandBuffer"));
+    if (!cb) return;
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"irisxe-dump"];
+    for (unsigned k = 0; k < XE_DRAW_MAX_RT; k++) {
+        id t = st->rt[k];
+        if (!t || object_getClass(t) != gTexClass) continue;
+        XeTex *x = tex(t);
+        NSUInteger bpp = dumpBpp(x->format), lvl = st->rtLevel[k];
+        if (!bpp || x->type != 2 || lvl >= x->levels) continue;
+        NSUInteger w = x->lvlW[lvl], h = x->lvlH[lvl];
+        if (w * h > 2048 * 2048) continue;
+        int n = __atomic_add_fetch(&gDumpFiles, 1, __ATOMIC_RELAXED);
+        if (n > 32) return;
+        NSString *fp = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%02d-pass%u-rt%u-f%lu-%lux%lu.raw", n,
+                        st->tracePass, k, (unsigned long)x->format, (unsigned long)w, (unsigned long)h]];
+        [t retain]; [fp retain];
+        ((void (*)(id, SEL, id))objc_msgSend)(cb, sel_registerName("addCompletedHandler:"), ^(id b) {
+            @autoreleasepool {
+                [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+                NSMutableData *d = [NSMutableData dataWithLength:w * h * bpp];
+                MTLRegion r = MTLRegionMake2D(0, 0, w, h);
+                ((void (*)(id, SEL, void *, NSUInteger, MTLRegion, NSUInteger))objc_msgSend)(t,
+                    sel_registerName("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), d.mutableBytes, w * bpp, r, lvl);
+                [d writeToFile:fp atomically:NO];
+            }
+            [t release]; [fp release];
+        });
+        os_log(gLog, "IrisXeMTL TRACE dump %{public}@", fp);
+    }
+}
 static void xe_rEndEncoding(id self, SEL _cmd) {
     drawCommon(self, 3, 0, 0, 0, 0, nil, 0, 0, 0);             // a clear without draws
     XeRState *st = rstate(self);                               // v0.49.0: close the draws' segment
@@ -1552,6 +1599,7 @@ static void xe_rEndEncoding(id self, SEL _cmd) {
             os_log_error(gLog, "IrisXeMTL: multisample resolve: could not copy format %lu -> %lu", (unsigned long)a->format, (unsigned long)b->format);
         }
     }
+    dumpPass(self, st);                                         // v0.70.47
     struct objc_super sup = { self, class_getSuperclass(gRenderClass) };
     ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
 }
