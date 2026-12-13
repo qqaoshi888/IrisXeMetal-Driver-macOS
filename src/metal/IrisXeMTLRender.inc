@@ -198,6 +198,28 @@ static Class gRPipeClass, gRenderClass;
 static Ivar gRPipeIvar, gRenderIvar;
 static XeRPipe *rpipe(id p) { return p && object_getClass(p) == gRPipeClass ? *(XeRPipe **)((char *)p + ivar_getOffset(gRPipeIvar)) : NULL; }
 
+// ---- v0.70.46: trace of an app's render work (issue #8: Calendar's popover background is missing with our driver,
+// and the compiler switches don't change it). On with the word "trace" in IrisXe-Compiler (sudo sysctl
+// debug.irisxe_compiler="trace", then reopen the app): every pipeline, render pass and draw is logged, with the
+// formats, sizes, load / store, blending and the textures read. Log only (no pictures): sandboxed apps can't write
+// files. At most 6000 lines per process.
+static int gTraceLeft = 6000;
+static uint32_t gTracePasses;
+static bool traceOn(void) { return (xeCompilerSwitches() & 0x100) && gTraceLeft > 0; }
+#define XTRACE(fmt, ...) do { if (traceOn()) { __atomic_sub_fetch(&gTraceLeft, 1, __ATOMIC_RELAXED); \
+    os_log(gLog, "IrisXeMTL TRACE " fmt, ##__VA_ARGS__); } } while (0)
+static const char *traceTex(id t, char *b, size_t n) {
+    if (!t) { snprintf(b, n, "-"); return b; }
+    if (object_getClass(t) != gTexClass) { snprintf(b, n, "not ours (%s)", class_getName(object_getClass(t))); return b; }
+    XeTex *x = tex(t);
+    NSString *l = x->label;
+    snprintf(b, n, "t%05x pf%lu %lux%lu L%lu%s%s%s%s s%lu%s%.24s", (unsigned)(((uintptr_t)t >> 4) & 0xfffff), (unsigned long)x->format,
+             (unsigned long)x->width, (unsigned long)x->height, (unsigned long)x->levels,
+             x->ios ? (x->iosDirect ? " ios" : " ios-copy") : "", x->onBuffer ? " onbuf" : "", x->srcBuf ? " srcbuf" : "",
+             x->swz ? " swz" : "", (unsigned long)x->samples, l.length ? " " : "", l.length ? l.UTF8String : "");
+    return b;
+}
+
 // MTLVertexFormat -> Gen format and the components it has (rest: 0, 0, 1)
 static bool vtxFormat(NSUInteger f, uint32_t *gen, uint32_t *comps, bool *isInt) {
     static const struct { NSUInteger f; uint32_t gen, comps, isInt; } t[] = {
@@ -517,6 +539,19 @@ static id newRenderPipeline(id dev, id desc, NSError **err) {
         }
         p->dev = [dev retain];
         snprintf(p->name, sizeof(p->name), "%s + %s", fnName(vf).UTF8String ?: "?", fnName(ff).UTF8String ?: "?");
+        if (traceOn()) {                                                    // v0.70.46
+            char rts[400] = ""; size_t o = 0;
+            for (unsigned k = 0; k < p->nrt && o < sizeof(rts) - 80; k++) {
+                struct XeDrawBlend *b = &p->blend[k];
+                o += snprintf(rts + o, sizeof(rts) - o, " rt%u pf%lu blend %u %u/%u op%u a %u/%u op%u mask %x;", k, (unsigned long)p->rtPF[k],
+                              b->enable, b->src, b->dst, b->op, b->srcA, b->dstA, b->opA, b->writeMask);
+            }
+            NSUInteger sc = ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, sel_registerName("rasterSampleCount"));
+            BOOL a2c = ((BOOL (*)(id, SEL))objc_msgSend)(desc, sel_registerName("isAlphaToCoverageEnabled"));
+            XTRACE("pipe %{public}s label %{public}@:%{public}s depth pf%lu stencil pf%lu samples %lu a2c %d fs flags 0x%x writes 0x%x",
+                   p->name, ((id (*)(id, SEL))objc_msgSend)(desc, sel_registerName("label")) ?: @"-", rts, (unsigned long)p->depthPF,
+                   (unsigned long)p->stencilPF, (unsigned long)sc, a2c, p->fi.flags, p->fi.rtMask);
+        }
         p->label = [((id (*)(id, SEL))objc_msgSend)(desc, sel_registerName("label")) copy];
         msg = [NSString stringWithFormat:@"%@ [%s] + %@ [%s] (code: vs 0x%llx ps 0x%llx)", fnName(vf), vlog, fnName(ff), flog,
                (unsigned long long)bufVA(p->vsBuf, 0), (unsigned long long)bufVA(p->psBuf, 0)];   // v0.42.2: for hang reports
@@ -592,6 +627,7 @@ typedef struct {
     id arena; uint8_t *arenaPtr; NSUInteger arenaOff, arenaLen;   // v0.68.45: their bytes, packed (see bytesBuffer)
     // v0.66.0: multisample resolve (a copy: multisample textures have one sample, see xe_newTexture)
     id resolve[XE_DRAW_MAX_RT]; uint32_t resolveLevel[XE_DRAW_MAX_RT]; uint32_t resolveOn;
+    uint32_t tracePass, traceDraws;       // v0.70.46
 } XeRState;
 static XeRState *rstate(id enc) {
     XeRState **slot = (XeRState **)((char *)enc + ivar_getOffset(gRenderIvar));
@@ -671,6 +707,26 @@ static id xe_renderCommandEncoder(id self, SEL _cmd, id pass) {
                 st->clearDepth = true; st->depthClear = (float)(v < 0 ? 0 : v > 1 ? 1 : v);
             }
         }
+    }
+    if (traceOn()) {                                                        // v0.70.46
+        st->tracePass = __atomic_add_fetch(&gTracePasses, 1, __ATOMIC_RELAXED);
+        for (unsigned k = 0; k < XE_DRAW_MAX_RT; k++) {
+            id ca = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(cas, sel_registerName("objectAtIndexedSubscript:"), k);
+            id t = ca ? ((id (*)(id, SEL))objc_msgSend)(ca, sel_registerName("texture")) : nil;
+            if (!t) continue;
+            char tb[160], rb[160];
+            NSUInteger load = ((NSUInteger (*)(id, SEL))objc_msgSend)(ca, sel_registerName("loadAction"));
+            NSUInteger store = ((NSUInteger (*)(id, SEL))objc_msgSend)(ca, sel_registerName("storeAction"));
+            NSUInteger slice = ((NSUInteger (*)(id, SEL))objc_msgSend)(ca, sel_registerName("slice"));
+            MTLClearColor cc = [(MTLRenderPassColorAttachmentDescriptor *)ca clearColor];
+            XTRACE("pass %u rt%u %{public}s level %u slice %lu load %lu store %lu clear %.3f %.3f %.3f %.3f resolve %{public}s",
+                   st->tracePass, k, traceTex(t, tb, sizeof(tb)), st->rtLevel[k], (unsigned long)slice, (unsigned long)load,
+                   (unsigned long)store, cc.red, cc.green, cc.blue, cc.alpha, traceTex(st->resolve[k], rb, sizeof(rb)));
+        }
+        char db[160], sb[160];
+        XTRACE("pass %u area %ux%u depth %{public}s%{public}s stencil %{public}s%{public}s", st->tracePass, st->width, st->height,
+               traceTex(st->depthTex, db, sizeof(db)), st->clearDepth ? " clear" : "", traceTex(st->stencilTex, sb, sizeof(sb)),
+               st->clearStencil ? " clear" : "");
     }
     return [enc autorelease];
 }
@@ -1087,6 +1143,24 @@ static void drawWith(id cb, XeRState *st, NSUInteger prim, NSUInteger start, NSU
     if (!st->width || !st->height) { os_log_error(gLog, "IrisXeMTL: render pass without a color attachment"); return; }
     static const uint32_t topo[] = { 1, 2, 3, 4, 5 };            // MTLPrimitiveType Point, Line, LineStrip, Triangle, TriangleStrip
     if (prim > 4) { os_log_error(gLog, "IrisXeMTL: primitive type %lu", (unsigned long)prim); return; }
+    if (draw && traceOn()) {                                                // v0.70.46
+        char texs[700] = ""; size_t o = 0;
+        for (unsigned i = 0; i < XE_DRAW_MAX_FTEX && o < sizeof(texs) - 170; i++) {
+            if (!st->ftex[i]) continue;
+            char tb[160];
+            o += snprintf(texs + o, sizeof(texs) - o, " f%u=%s%s;", i, traceTex(st->ftex[i], tb, sizeof(tb)), st->ftexBase[i] ? " (one level)" : "");
+        }
+        XeDSS *z = dssOf(st->dss);
+        char ds[120] = "-";
+        if (z) snprintf(ds, sizeof(ds), "depth f%u w%u stencil f%u fail%u zfail%u pass%u r%02x w%02x ref %u",
+                        z->depthFunc, z->depthWrite, z->front.func, z->front.fail, z->front.depthFail, z->front.pass,
+                        z->front.readMask, z->front.writeMask, st->frontRef);
+        XTRACE("draw pass %u #%u %{public}s prim %lu n %lu x%lu%{public}s vp %.0f,%.0f %.0fx%.0f sc %{public}s%lu,%lu %lux%lu cull %lu ds %{public}s tex:%{public}s",
+               st->tracePass, ++st->traceDraws, p->name, (unsigned long)prim, (unsigned long)count, (unsigned long)inst, ib ? " indexed" : "",
+               st->haveVP ? st->vp.originX : 0, st->haveVP ? st->vp.originY : 0, st->haveVP ? st->vp.width : 0, st->haveVP ? st->vp.height : 0,
+               st->haveSC ? "" : "(none) ", (unsigned long)st->sc.x, (unsigned long)st->sc.y, (unsigned long)st->sc.width,
+               (unsigned long)st->sc.height, (unsigned long)st->cull, ds, texs);
+    }
     static XeDrawCmd k0;
     XeDrawCmd *k = &k0;
     memset(k, 0, sizeof(*k));
@@ -1327,6 +1401,7 @@ static id builtinLibrary(id dev) {
     return gBuiltinLib;
 }
 static void genMips(id enc, id t) {
+    { char tb[160]; XTRACE("generateMipmaps %{public}s", traceTex(t, tb, sizeof(tb))); }   // v0.70.46
     XeTex *x = t && object_getClass(t) == gTexClass ? tex(t) : NULL;
     if (!x) { os_log_error(gLog, "IrisXeMTL: generateMipmapsForTexture: not our texture"); return; }
     if (x->levels < 2) return;

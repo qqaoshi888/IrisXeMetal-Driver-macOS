@@ -759,8 +759,16 @@ static void xe_blitTexToBufOpt(id self, SEL _cmd, id t, NSUInteger slice, NSUInt
                                id buf, NSUInteger off, NSUInteger bpr, NSUInteger bpi, NSUInteger opts) {
     xe_blitTexToBuf(self, _cmd, t, slice, level, o, sz, buf, off, bpr, bpi);
 }
+static bool traceOn(void);                              // v0.70.46: IrisXeMTLRender.inc
+static const char *traceTex(id t, char *b, size_t n);
 static void xe_blitTexToTex(id self, SEL _cmd, id s, NSUInteger sSlice, NSUInteger sLevel, MTLOrigin so, MTLSize sz,
                             id d, NSUInteger dSlice, NSUInteger dLevel, MTLOrigin dorig) {
+    if (traceOn()) {
+        char ta[160], tb[160];
+        os_log(gLog, "IrisXeMTL TRACE copy %{public}s L%lu (%lu,%lu) %lux%lu -> %{public}s L%lu (%lu,%lu)", traceTex(s, ta, sizeof(ta)),
+               (unsigned long)sLevel, (unsigned long)so.x, (unsigned long)so.y, (unsigned long)sz.width, (unsigned long)sz.height,
+               traceTex(d, tb, sizeof(tb)), (unsigned long)dLevel, (unsigned long)dorig.x, (unsigned long)dorig.y);
+    }
     if (isTiled(s) || isTiled(d)) {                     // v0.57.9: drawn (directly, or through a temporary linear texture)
         XeTex *a = object_getClass(s) == gTexClass ? tex(s) : NULL, *b = object_getClass(d) == gTexClass ? tex(d) : NULL;
         id cb = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("commandBuffer"));
