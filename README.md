@@ -8,7 +8,7 @@ What is left and how to help: [ROADMAP.md](ROADMAP.md) · [CONTRIBUTING.md](CONT
 
 ## Progress
 
-Rough estimates, updated with each build (v0.70.44):
+Rough estimates, updated with each build (v0.70.45):
 
 ```
 Display (panel, HiDPI, EDID)       ████████████████████ 100%
