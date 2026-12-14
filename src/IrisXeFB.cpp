@@ -281,6 +281,8 @@ void IrisXeFB::readFirmwareLink() {
 // v0.70.49 (issue #1, OLED wake: "CR failed st=0000 adj=11"): careful = a retry. It applies the voltage swing /
 // pre-emphasis the panel asks for (DPCD 0x206/0x207 -> 0x103..) and waits the panel's own EQ interval (DPCD 0x00E)
 // instead of our fixed 0.5 ms. The first try stays as before (panels that train at once see no change).
+static UInt8 sDpcdBl[4];       // v0.70.50: DPCD 0x720-0x723 before display sleep (OLED wake)
+static bool  sDpcdBlOK;
 static void laneSetFromAdjust(const UInt8 *st, UInt8 n, UInt8 *set) {
     for (UInt8 l = 0; l < n; l++) {
         UInt8 a = (UInt8)(st[4 + l / 2] >> ((l & 1) * 4));
@@ -1024,6 +1026,14 @@ void IrisXeFB::setDisplayPower(UInt32 state) {
         // On wake we must wake it and retrain the eDP link.
         if (!PE_parse_boot_argn("-irisxenostageb", nullptr, 0)) {
             UInt8 d3 = 0x02;
+            // v0.70.50 (#1, OLED black after wake although the link trained): the panel's own (AUX / DPCD) backlight
+            // and brightness registers 0x720-0x723, as the firmware set them, to give back after D0. An OLED has
+            // no PWM backlight (IrisXe-Backlight "not available"); D3 may reset these.
+            sDpcdBlOK = auxNativeRead(0x720, sDpcdBl, 4) == 4;
+            if (sDpcdBlOK) {
+                char b[48]; snprintf(b, sizeof(b), "%02x %02x %02x %02x", sDpcdBl[0], sDpcdBl[1], sDpcdBl[2], sDpcdBl[3]);
+                setProperty("IrisXe-DPCD720-BeforeSleep", b);
+            }
             bool w = auxNativeWrite(0x600, &d3, 1) > 0;
             LOG("display power %u -> %u: backlight off, panel D3 (DPCD 0x600 write %s)", powerState, state, w ? "ok" : "FAILED");
         } else LOG("display power -> %u: backlight off (-irisxenostageb: panel stays on)", state);
@@ -1058,6 +1068,24 @@ void IrisXeFB::setDisplayPower(UInt32 state) {
                 ok = retrainFull(rep1, sizeof(rep1), true);
             }
             if (!ok) setProperty("IrisXe-LinkTrainFailed", rep1);
+            // v0.70.50: link status after training, and the panel's backlight registers before / after giving them back
+            {
+                UInt8 ls[6] = { 0 }, now[4] = { 0 }, after[4] = { 0 };
+                auxNativeRead(0x202, ls, 6);
+                bool rd = auxNativeRead(0x720, now, 4) == 4;
+                if (sDpcdBlOK) {
+                    auxNativeWrite(0x721, &sDpcdBl[1], 1);                // backlight mode
+                    auxNativeWrite(0x722, &sDpcdBl[2], 2);                // brightness MSB, LSB
+                    auxNativeWrite(0x720, &sDpcdBl[0], 1);                // display control (backlight enable)
+                }
+                bool ra = auxNativeRead(0x720, after, 4) == 4;
+                char b[160];
+                snprintf(b, sizeof(b), "link 202-207 %02x %02x %02x %02x %02x %02x | 720-723 at wake %s%02x %02x %02x %02x | restored %s -> %s%02x %02x %02x %02x",
+                         ls[0], ls[1], ls[2], ls[3], ls[4], ls[5], rd ? "" : "(read failed) ", now[0], now[1], now[2], now[3],
+                         sDpcdBlOK ? "yes" : "no (not saved)", ra ? "" : "(read failed) ", after[0], after[1], after[2], after[3]);
+                setProperty("IrisXe-WakePanel", b);
+                LOG("wake panel: %s", b);
+            }
             // v0.70.33: logged (issue #1: an OLED stayed black after display sleep, and nothing here was logged)
             LOG("display power %u -> 2: panel D0 (DPCD 0x600 write %s), link retrain %s%s: %s", powerState, w ? "ok" : "FAILED",
                 ok ? "ok" : "FAILED", ok && !first ? " (careful retry)" : "", rep1);

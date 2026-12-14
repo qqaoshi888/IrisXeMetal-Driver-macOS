@@ -752,6 +752,13 @@ static void dispatchCommon(id self, MTLSize groups, MTLSize tpg, NSUInteger grid
         if (recOn()) recordCmd("compute dispatch (not replayed)", k, sizeof(*k), NULL, 0);   // v0.44.2: a marker
     }
     endKernelCommand(cb);
+    // v0.70.50 (#9, Photos viewer: the picture showed for 0.5 s, then went blank): a kernel that writes an IOSurface
+    // texture we hold as a copy (Core Image's YUV destinations: 2 planes, "copied: not suitable for drawing in place")
+    // must copy it out to the IOSurface when the command buffer completes - only render targets and blits did.
+    for (int i = 0; k && i < XE_MAX_TEX; i++) {
+        id t = st->tex[i];
+        if (t && object_getClass(t) == gTexClass && (tex(t)->usage & MTLTextureUsageShaderWrite)) markIOS(cb, t);
+    }
     os_log(gLog, "IrisXeMTL: dispatch %lu groups x %lu threads (grid %lu), %d buffers -> command %p",
            (unsigned long)groups.width, (unsigned long)tpg.width, (unsigned long)gridX, nb, k);
 }

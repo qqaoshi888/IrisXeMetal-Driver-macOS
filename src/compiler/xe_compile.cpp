@@ -255,6 +255,66 @@ static bool linkVisible(llvm::Module *M, std::vector<llvm::Module *> &X, const s
 // Anything the alloca is used for that is not understood (a call, its address stored somewhere) leaves it unchanged.
 // v0.70.49: a phi of a whole {<4 x T>, i8} texture result (mediaanalysisd's TARR_concat: two reads in two branches,
 // joined) -> one phi per field that is extracted after it; the extractvalues move into the predecessors
+// v0.70.50: loads from a constant global array (WhatsApp's lavaLampFragment: [8 x {float2, float3, float, float}]
+// indexed by the loop counter). All-constant addresses -> the constant itself; one run-time index into an array of
+// <= 32 elements -> a chain of selects between the 32 (or fewer) constants. We have no constant memory for them.
+static void constGlobalLoads(LLVMValueRef entry) {
+    llvm::Function *F = llvm::unwrap<llvm::Function>(entry);
+    if (!F || F->isDeclaration()) return;
+    const llvm::DataLayout &DL = F->getParent()->getDataLayout();
+    std::vector<llvm::LoadInst *> loads;
+    for (llvm::BasicBlock &B : *F)
+        for (llvm::Instruction &I : B)
+            if (auto *L = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+                llvm::Value *p = L->getPointerOperand()->stripPointerCasts();
+                if (auto *G = llvm::dyn_cast<llvm::GEPOperator>(p)) p = G->getPointerOperand()->stripPointerCasts();
+                auto *GV = llvm::dyn_cast<llvm::GlobalVariable>(p);
+                if (GV && GV->isConstant() && GV->hasDefinitiveInitializer() && GV->getAddressSpace() != 3) loads.push_back(L);
+            }
+    for (llvm::LoadInst *L : loads) {
+        llvm::Value *ptr = L->getPointerOperand();
+        if (auto *C = llvm::dyn_cast<llvm::Constant>(ptr)) {
+            if (llvm::Constant *v = llvm::ConstantFoldLoadFromConstPtr(C, L->getType(), DL)) {
+                L->replaceAllUsesWith(v);
+                L->eraseFromParent();
+            }
+            continue;
+        }
+        auto *G = llvm::dyn_cast<llvm::GetElementPtrInst>(ptr);
+        if (!G || !llvm::isa<llvm::Constant>(G->getPointerOperand())) continue;
+        int dyn = -1;
+        for (unsigned k = 1; k < G->getNumOperands(); k++)
+            if (!llvm::isa<llvm::ConstantInt>(G->getOperand(k))) { if (dyn >= 0) { dyn = -2; break; } dyn = (int)k; }
+        if (dyn < 2) continue;                                     // exactly one run-time index, not the first one
+        std::vector<llvm::Value *> before;
+        for (int k = 1; k < dyn; k++) before.push_back(G->getOperand((unsigned)k));
+        llvm::Type *at = llvm::GetElementPtrInst::getIndexedType(G->getSourceElementType(), before);
+        auto *arr = at ? llvm::dyn_cast<llvm::ArrayType>(at) : nullptr;
+        if (!arr || arr->getNumElements() == 0 || arr->getNumElements() > 32) continue;
+        llvm::Value *idx = G->getOperand((unsigned)dyn);
+        std::vector<llvm::Constant *> vals;
+        for (uint64_t e = 0; e < arr->getNumElements(); e++) {
+            std::vector<llvm::Constant *> ix;
+            for (unsigned k = 1; k < G->getNumOperands(); k++)
+                ix.push_back(k == (unsigned)dyn ? llvm::ConstantInt::get(idx->getType(), e)
+                                                : llvm::cast<llvm::Constant>(G->getOperand(k)));
+            llvm::Constant *cg = llvm::ConstantExpr::getGetElementPtr(G->getSourceElementType(),
+                                                                      llvm::cast<llvm::Constant>(G->getPointerOperand()), ix);
+            llvm::Constant *v = llvm::ConstantFoldLoadFromConstPtr(cg, L->getType(), DL);
+            if (!v) { vals.clear(); break; }
+            vals.push_back(v);
+        }
+        if (vals.empty()) continue;
+        llvm::IRBuilder<> B(L);
+        llvm::Value *r = vals[0];
+        for (size_t e = 1; e < vals.size(); e++)
+            r = B.CreateSelect(B.CreateICmpEQ(idx, llvm::ConstantInt::get(idx->getType(), e)), vals[e], r);
+        L->replaceAllUsesWith(r);
+        L->eraseFromParent();
+        if (G->use_empty()) G->eraseFromParent();
+    }
+}
+
 static void splitStructPhis(LLVMValueRef entry) {
     llvm::Function *F = llvm::unwrap<llvm::Function>(entry);
     if (!F || F->isDeclaration()) return;
@@ -4876,7 +4936,7 @@ static int compileComputeOnce(const void *bitcode, size_t len, const char *funct
         rc = -1;
     } else {
         LLVMValueRef fn = LLVMGetNamedFunction(c.mod, function);
-        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); splitStructPhis(fn); simplifyAllocas(fn); splitSincos(fn); foldConstants(fn); }     // v0.51.2, v0.51.5
+        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); splitStructPhis(fn); constGlobalLoads(fn); simplifyAllocas(fn); splitSincos(fn); foldConstants(fn); }     // v0.51.2, v0.51.5
         if (fn && !LLVMIsDeclaration(fn) && getenv("XEC_SPILLTEST") && getenv("XEC_SPILLIR"))
             pressureSpill(fn, (unsigned)atoi(getenv("XEC_SPILLIR")), 400);              // test only
         if (!fn || LLVMIsDeclaration(fn)) {
@@ -4961,7 +5021,7 @@ static int compileRenderOnce(const void *bitcode, size_t len, const char *functi
         LLVMDisposeModule(c.mod);
     } else {
         LLVMValueRef fn = LLVMGetNamedFunction(c.mod, function);
-        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); splitStructPhis(fn); simplifyAllocas(fn); splitSincos(fn); foldConstants(fn); if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOUNROLL")) unrollShortLoops(fn); simplifyAllocas(fn);   /* v0.70.44: again, the unrolled loop now stores at fixed places */ if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOHOIST") && !c.spillMode && spills.empty() && !pressureTarget && !callsDiscard(fn)) hoistConstLoads(fn);   /* v0.62.2: not when spilling (white window outlines) */ if (getenv("XEC_NOSINK") == nullptr) { sinkAcrossBlocks(fn); sinkSamples(fn); } if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOGROUP") && ((!c.spillMode && spills.empty() && !pressureTarget) || getenv("XEC_GROUPSPILL"))) groupReads(fn);   /* v0.61.1: not when spilling (the spill code then lost a sample's value: white window edges) */ if (getenv("XEC_DUMPIR")) LLVMPrintModuleToFile(c.mod, getenv("XEC_DUMPIR"), nullptr);
+        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); splitStructPhis(fn); constGlobalLoads(fn); simplifyAllocas(fn); splitSincos(fn); foldConstants(fn); if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOUNROLL")) unrollShortLoops(fn); simplifyAllocas(fn);   /* v0.70.44: again, the unrolled loop now stores at fixed places */ if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOHOIST") && !c.spillMode && spills.empty() && !pressureTarget && !callsDiscard(fn)) hoistConstLoads(fn);   /* v0.62.2: not when spilling (white window outlines) */ if (getenv("XEC_NOSINK") == nullptr) { sinkAcrossBlocks(fn); sinkSamples(fn); } if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOGROUP") && ((!c.spillMode && spills.empty() && !pressureTarget) || getenv("XEC_GROUPSPILL"))) groupReads(fn);   /* v0.61.1: not when spilling (the spill code then lost a sample's value: white window edges) */ if (getenv("XEC_DUMPIR")) LLVMPrintModuleToFile(c.mod, getenv("XEC_DUMPIR"), nullptr);
             if (getenv("XEC_STATS") && spills.empty()) maxLiveStats(fn);
             c.origIdx = numberInstructions(fn);
             if (!spills.empty()) applySpills(fn, c.origIdx, spills);
