@@ -253,6 +253,43 @@ static bool linkVisible(llvm::Module *M, std::vector<llvm::Module *> &X, const s
 //  - a load of exactly such a place, with one store there that comes first (dominates it) and nothing else that could
 //    write there (a store at an unknown place), gets the stored value directly; the store is then removed.
 // Anything the alloca is used for that is not understood (a call, its address stored somewhere) leaves it unchanged.
+// v0.70.49: a phi of a whole {<4 x T>, i8} texture result (mediaanalysisd's TARR_concat: two reads in two branches,
+// joined) -> one phi per field that is extracted after it; the extractvalues move into the predecessors
+static void splitStructPhis(LLVMValueRef entry) {
+    llvm::Function *F = llvm::unwrap<llvm::Function>(entry);
+    if (!F || F->isDeclaration()) return;
+    std::vector<llvm::PHINode *> phis;
+    for (llvm::BasicBlock &B : *F)
+        for (llvm::PHINode &P : B.phis())
+            if (P.getType()->isStructTy()) phis.push_back(&P);
+    for (llvm::PHINode *P : phis) {
+        bool ok = !P->use_empty();
+        for (llvm::User *U : P->users()) {
+            auto *E = llvm::dyn_cast<llvm::ExtractValueInst>(U);
+            if (!E || E->getNumIndices() != 1) { ok = false; break; }
+        }
+        if (!ok) continue;
+        std::map<unsigned, llvm::PHINode *> field;
+        std::vector<llvm::ExtractValueInst *> uses;
+        for (llvm::User *U : P->users()) uses.push_back(llvm::cast<llvm::ExtractValueInst>(U));
+        for (llvm::ExtractValueInst *E : uses) {
+            unsigned k = E->getIndices()[0];
+            llvm::PHINode *&np = field[k];
+            if (!np) {
+                np = llvm::PHINode::Create(E->getType(), P->getNumIncomingValues(), P->getName() + ".f", P);
+                for (unsigned i = 0; i < P->getNumIncomingValues(); i++) {
+                    llvm::BasicBlock *pb = P->getIncomingBlock(i);
+                    llvm::Value *iv = llvm::ExtractValueInst::Create(P->getIncomingValue(i), { k }, "", pb->getTerminator());
+                    np->addIncoming(iv, pb);
+                }
+            }
+            E->replaceAllUsesWith(np);
+            E->eraseFromParent();
+        }
+        if (P->use_empty()) P->eraseFromParent();
+    }
+}
+
 static void simplifyAllocas(LLVMValueRef entry) {
     llvm::Function *F = llvm::unwrap<llvm::Function>(entry);
     if (!F || F->isDeclaration()) return;
@@ -579,6 +616,7 @@ public:
     // milestone 3f: threadgroup memory (shared local memory) and barriers
     std::map<LLVMValueRef, uint32_t> slmOff;          // threadgroup arrays -> byte offset in the group's SLM
     uint32_t slmBytes = 0;
+    bool tgArg = false;              // v0.70.49: a [[threadgroup(0)]] buffer argument after the static SLM
     bool usesBarrier = false;
     // v0.29.1: private arrays (alloca) live in a scratch buffer (buffer slot 5):
     // per lane privBytes, at g1.5 + (hardware thread id * 8 + lane) * privBytes;
@@ -936,6 +974,22 @@ public:
                     }
                 }
                 if (!found) fail("buffer argument %u without a location index", idx);
+                unsigned as = 0;
+                for (unsigned i = 2; i + 1 < n; i++) {
+                    unsigned l2 = 0; const char *s = LLVMGetMDString(f[i], &l2);
+                    if (s && std::string(s, l2) == "air.address_space" && LLVMIsAConstantInt(f[i + 1]))
+                        as = (unsigned)LLVMConstIntGetZExtValue(f[i + 1]);
+                }
+                if (as == 3) {
+                    // v0.70.49: threadgroup buffer argument (WindowServer's compute_average_luma): its memory follows
+                    // the kernel's own threadgroup arrays; the length comes at dispatch (setThreadgroupMemoryLength)
+                    if (loc != 0 || tgArg) fail("threadgroup buffer index %u: only one, at index 0, is supported yet", loc);
+                    tgArg = true;
+                    slmBytes = (slmBytes + 15) & ~15u;
+                    v.kind = Val::IMM; v.imm = slmBytes; v.type = UD;
+                    vals[p] = v;
+                    continue;
+                }
                 if (loc >= 6) fail("buffer index %u: only buffers 0..5 are supported yet", loc);
                 if (loc == 5 && privBytes) fail("this kernel has private arrays: buffer index 5 must stay free (scratch)");
                 v.kind = Val::SCALAR; v.nr = bufReg; v.dw = (uint8_t)loc; v.type = UD;
@@ -965,6 +1019,25 @@ public:
                 else if (k == "air.threads_per_threadgroup")         c = { sc(2, 1), sc(2, 2), sc(2, 5) };
                 else if (k == "air.threads_per_grid")                c = { sc(1, 6), sc(2, 3), sc(2, 4) };
                 else if (k == "air.thread_index_in_simdgroup")       c = { regVal(3, UD) };
+                else if (k == "air.threadgroups_per_grid") {
+                    // v0.70.49: number of groups = ceil(grid / group size) per dimension, worked out once here
+                    //   (float; exact for these sizes after the +-1 fix-up); the registers live for the whole kernel
+                    Val gr[3] = { sc(1, 6), sc(2, 3), sc(2, 4) }, gs[3] = { sc(2, 1), sc(2, 2), sc(2, 5) };
+                    unsigned nc = isVec(LLVMTypeOf(p)) ? vecN(LLVMTypeOf(p)) : 1;
+                    for (unsigned d = 0; d < nc && d < 3; d++) {
+                        Val fa = mov(F, gr[d], UD), fb = mov(F, gs[d], UD);
+                        Val x = binop(OP_ADD, F, binop(OP_ADD, F, fa, fb), immF(-1.0f));
+                        Val inv = math(M_INV, F, fb, nullptr);
+                        Val q = unop((Op)69, F, binop(OP_MUL, F, x, inv));          // rndd
+                        Val r = binop(OP_ADD, F, x, binop(OP_MUL, F, q, fb), true);   // x - q * b
+                        q = selectVal(compare(C_GE, F, r, fb), binop(OP_ADD, F, q, immF(1.0f)), q, F);
+                        q = selectVal(compare(C_L, F, r, immF(0.0f)), binop(OP_ADD, F, q, immF(-1.0f)), q, F);
+                        Val u = mov(UD, q, F);
+                        ref[u.nr]++;
+                        c.push_back(u);
+                    }
+                    commit();
+                }
                 else if (k == "air.threads_per_simdgroup")           c = { im(8) };
                 else fail("kernel argument kind %s is not supported yet", k.c_str());
                 LLVMTypeRef pt = LLVMTypeOf(p);
@@ -1770,12 +1843,23 @@ public:
             LLVMValueRef o = LLVMGetOperand(I, off);
             // v0.51.2: constant texel offsets (-8..7) go in the message header (M0.2: U 11:8, V 7:4), as Mesa
             uint32_t offBits = 0;
-            if (one && LLVMIsAConstantInt(o)) {           // 1D: one i32 offset
+            std::vector<Val> dynOff;                      // v0.70.49: offsets known only at run time (Weather's Lanczos)
+            auto constOffsets = [&]() {
+                if (LLVMIsAConstantAggregateZero(o) || LLVMIsNull(o)) return true;
+                if (!(LLVMIsAConstantDataVector(o) || LLVMIsAConstantVector(o))) return false;
+                for (unsigned k = 0; k < (three ? 3u : 2u); k++) {
+                    LLVMValueRef e = LLVMGetAggregateElement(o, k);
+                    if (!e || !LLVMIsAConstantInt(e)) return false;
+                }
+                return true;
+            };
+            if (!one && !constOffsets()) dynOff = getv(o);
+            else if (one && LLVMIsAConstantInt(o)) {           // 1D: one i32 offset
                 long long v = LLVMConstIntGetSExtValue(o);
                 if (v < -8 || v > 7) fail("%s: texel offset %lld out of -8..7", name.c_str(), v);
                 offBits = ((uint32_t)v & 15) << 8;
             } else if (one && !LLVMIsNull(o)) fail("%s: texel offsets must be constants", name.c_str());
-            else if (!(LLVMIsAConstantAggregateZero(o) || LLVMIsNull(o))) {
+            else if (dynOff.empty() && !(LLVMIsAConstantAggregateZero(o) || LLVMIsNull(o))) {
                 for (unsigned k = 0; k < (three ? 3u : 2u); k++) {
                     LLVMValueRef e = LLVMIsAConstantDataVector(o) || LLVMIsAConstantVector(o) ? LLVMGetAggregateElement(o, k) : nullptr;
                     if (!e || !LLVMIsAConstantInt(e)) fail("%s: texel offsets must be constants", name.c_str());
@@ -1789,6 +1873,18 @@ public:
             else c = getv(LLVMGetOperand(I, 2));
             if (c.size() < (three ? 3u : 2u)) fail("%s: %s coordinates expected", name.c_str(), three ? "3D" : "2D");
             c.resize(three ? 3 : 2);
+            if (!dynOff.empty()) {
+                // v0.70.49: a run-time offset moves the (normalized) coordinate by offset / size texels (level 0 size,
+                // from resinfo); the header offsets only take constants
+                uint8_t rp = payload({ immU(0) }, UD);
+                uint8_t rs = newRegs(4);
+                sendNow(SFID_SAMPLER, descSampler(SMP_RESINFO, 1, 4, bti, 0), 0, rs, rp, -1);
+                for (unsigned k = 0; k < c.size() && k < dynOff.size(); k++) {
+                    Val inv = math(M_INV, F, mov(F, regVal((uint8_t)(rs + k), UD), UD), nullptr);
+                    Val of = mov(F, dynOff[k], D);
+                    c[k] = binop(OP_ADD, F, c[k], binop(OP_MUL, F, of, inv));
+                }
+            }
             if (arr) c.push_back(mov(F, get(LLVMGetOperand(I, 3)), UD));   // array layer as float
             // compute kernels have no derivatives: sample at level 0 (sample_lz); fragment functions (v0.36.0):
             // sample, the sampler takes the level of detail from the 2x2 pixel quad (mipmaps)
@@ -1854,6 +1950,15 @@ public:
         }
         if (name.rfind("air.atomic.", 0) == 0) return atomicCall(I, name);
         if (name == "air.get_read_sampler") return immU(0);   // v0.70.32: macOS 26, only fed to air.read_texture (ignored there)
+        if (name.rfind("air.is_null_texture", 0) == 0) {
+            // v0.70.49 (Weather's map overlay): a texture argument with nothing bound. Ours are then SURFTYPE_NULL
+            // surfaces, whose resinfo is 0: null = (width == 0)
+            unsigned bti = slotOf(LLVMGetOperand(I, 0), "a texture");
+            uint8_t p = payload({ immU(0) }, UD);
+            uint8_t d = newRegs(4);
+            sendNow(SFID_SAMPLER, descSampler(SMP_RESINFO, 1, 4, bti, 0), 0, d, p, -1);
+            return compare(C_Z, UD, regVal(d, UD), immU(0));
+        }
         if (name.find("_texture_") != std::string::npos) return textureCall(I, name);
         if (name.find("_depth_2d") != std::string::npos) return depthCall(I, name);
         // base name: air.[fast_]<op>.<type>  or  llvm.<op>.<type>
@@ -2276,12 +2381,19 @@ public:
             return;
         }
         case LLVMInsertValue: {                           // milestone 5b: structs (shader outputs) as flat component lists
-            if (LLVMGetNumIndices(I) != 1) fail("insertvalue with nested indices is not supported yet");
             std::vector<Val> c = structVals(LLVMGetOperand(I, 0));
-            unsigned k = LLVMGetIndices(I)[0], at = fieldStart(rt, k), n = compsOf(aggElem(rt, k));
+            // v0.70.49: nested indices (Core Image's Sampler_h: insertvalue ..., 0, 0): walk the path in the flat list
+            unsigned k = LLVMGetIndices(I)[0], at = 0;
+            LLVMTypeRef ft = rt;
+            for (unsigned d = 0; d < LLVMGetNumIndices(I); d++) {
+                if (!isAgg(ft)) fail("insertvalue: index %u goes into a non-aggregate", d);
+                k = LLVMGetIndices(I)[d];
+                at += fieldStart(ft, k);
+                ft = aggElem(ft, k);
+            }
+            unsigned n = compsOf(ft);
             if (c.size() < compsOf(rt)) c.resize(compsOf(rt), immU(0));    // v0.68.28: a shorter start value (Tint)
             LLVMValueRef fv = LLVMGetOperand(I, 1);
-            LLVMTypeRef ft = aggElem(rt, k);
             // v0.68.27: a struct inside the struct (Brave / Tint shaders) - its components, flattened
             std::vector<Val> f = isAgg(ft) ? structVals(fv) : getv(fv);
             if (f.size() != n && (LLVMIsUndef(fv) || LLVMIsPoison(fv) || LLVMIsAConstantAggregateZero(fv)))
@@ -2294,17 +2406,25 @@ public:
         }
         case LLVMExtractValue: {                          // {<4 x T>, i8} from texture reads/samples
             LLVMValueRef agg = LLVMGetOperand(I, 0);
-            if (LLVMGetNumIndices(I) != 1) fail("extractvalue with nested indices is not supported yet");
             unsigned k = LLVMGetIndices(I)[0];
             if (isAgg(LLVMTypeOf(agg)) && !LLVMIsACallInst(agg)) {   // 5b: our struct values (v0.68.30: + arrays)
                 LLVMTypeRef st = LLVMTypeOf(agg);
                 std::vector<Val> c = structVals(agg);
                 if (c.size() < compsOf(st)) c.resize(compsOf(st), immU(0));
-                unsigned at = fieldStart(st, k), n = compsOf(aggElem(st, k));
+                unsigned at = 0;                                     // v0.70.49: nested indices too
+                LLVMTypeRef et = st;
+                for (unsigned d = 0; d < LLVMGetNumIndices(I); d++) {
+                    if (!isAgg(et)) fail("extractvalue: index %u goes into a non-aggregate", d);
+                    k = LLVMGetIndices(I)[d];
+                    at += fieldStart(et, k);
+                    et = aggElem(et, k);
+                }
+                unsigned n = compsOf(et);
                 std::vector<Val> f(c.begin() + at, c.begin() + at + n);
                 if (vecRes || isAgg(rt)) vvals[I] = f; else vals[I] = f[0];
                 return;
             }
+            if (LLVMGetNumIndices(I) != 1) fail("extractvalue with nested indices is not supported yet");
             if (k == 0 && vvals.count(agg)) {
                 if (vecRes) vvals[I] = vvals[agg]; else vals[I] = vvals[agg][0];     // v0.37.1: {float, i8} (depth)
                 return;
@@ -4756,7 +4876,7 @@ static int compileComputeOnce(const void *bitcode, size_t len, const char *funct
         rc = -1;
     } else {
         LLVMValueRef fn = LLVMGetNamedFunction(c.mod, function);
-        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); simplifyAllocas(fn); splitSincos(fn); foldConstants(fn); }     // v0.51.2, v0.51.5
+        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); splitStructPhis(fn); simplifyAllocas(fn); splitSincos(fn); foldConstants(fn); }     // v0.51.2, v0.51.5
         if (fn && !LLVMIsDeclaration(fn) && getenv("XEC_SPILLTEST") && getenv("XEC_SPILLIR"))
             pressureSpill(fn, (unsigned)atoi(getenv("XEC_SPILLIR")), 400);              // test only
         if (!fn || LLVMIsDeclaration(fn)) {
@@ -4778,7 +4898,7 @@ static int compileComputeOnce(const void *bitcode, size_t len, const char *funct
                     }
                     if (outDW) *outDW = n;
                     if (outInfo) *outInfo = c.slmBytes | (c.usesBarrier ? 0x80000000u : 0) | ((c.privBytes / 16) << 24) |
-                                            ((uint32_t)c.constSamplers.size() << 17);
+                                            ((uint32_t)c.constSamplers.size() << 17) | (c.tgArg ? 0x00100000u : 0);
                     for (size_t k = 0; k < c.constSamplers.size() && outSamplers; k++) outSamplers[k] = c.constSamplers[k];
                     char extra[96] = "";
                     if (c.slmBytes || c.usesBarrier)
@@ -4841,7 +4961,7 @@ static int compileRenderOnce(const void *bitcode, size_t len, const char *functi
         LLVMDisposeModule(c.mod);
     } else {
         LLVMValueRef fn = LLVMGetNamedFunction(c.mod, function);
-        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); simplifyAllocas(fn); splitSincos(fn); foldConstants(fn); if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOUNROLL")) unrollShortLoops(fn); simplifyAllocas(fn);   /* v0.70.44: again, the unrolled loop now stores at fixed places */ if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOHOIST") && !c.spillMode && spills.empty() && !pressureTarget && !callsDiscard(fn)) hoistConstLoads(fn);   /* v0.62.2: not when spilling (white window outlines) */ if (getenv("XEC_NOSINK") == nullptr) { sinkAcrossBlocks(fn); sinkSamples(fn); } if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOGROUP") && ((!c.spillMode && spills.empty() && !pressureTarget) || getenv("XEC_GROUPSPILL"))) groupReads(fn);   /* v0.61.1: not when spilling (the spill code then lost a sample's value: white window edges) */ if (getenv("XEC_DUMPIR")) LLVMPrintModuleToFile(c.mod, getenv("XEC_DUMPIR"), nullptr);
+        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); splitStructPhis(fn); simplifyAllocas(fn); splitSincos(fn); foldConstants(fn); if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOUNROLL")) unrollShortLoops(fn); simplifyAllocas(fn);   /* v0.70.44: again, the unrolled loop now stores at fixed places */ if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOHOIST") && !c.spillMode && spills.empty() && !pressureTarget && !callsDiscard(fn)) hoistConstLoads(fn);   /* v0.62.2: not when spilling (white window outlines) */ if (getenv("XEC_NOSINK") == nullptr) { sinkAcrossBlocks(fn); sinkSamples(fn); } if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOGROUP") && ((!c.spillMode && spills.empty() && !pressureTarget) || getenv("XEC_GROUPSPILL"))) groupReads(fn);   /* v0.61.1: not when spilling (the spill code then lost a sample's value: white window edges) */ if (getenv("XEC_DUMPIR")) LLVMPrintModuleToFile(c.mod, getenv("XEC_DUMPIR"), nullptr);
             if (getenv("XEC_STATS") && spills.empty()) maxLiveStats(fn);
             c.origIdx = numberInstructions(fn);
             if (!spills.empty()) applySpills(fn, c.origIdx, spills);

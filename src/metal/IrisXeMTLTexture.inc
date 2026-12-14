@@ -876,8 +876,12 @@ static id xe_sampLabel(id s, SEL c)  { return samp(s)->label; }
 
 // methods a texture doesn't have: log once, return 0 (like the device)
 static const char *texProtoTypes(SEL sel) {
-    const char *names[] = { "MTLTexture", "MTLResource", "MTLSamplerState", "MTLAllocation", "MTLBuffer" };
-    for (int i = 0; i < 5; i++) {
+    // v0.70.49: + the pipeline / encoder / command buffer protocols (their classes forward here too now)
+    const char *names[] = { "MTLTexture", "MTLResource", "MTLSamplerState", "MTLAllocation", "MTLBuffer",
+                            "MTLComputePipelineState", "MTLRenderPipelineState", "MTLDepthStencilState",
+                            "MTLComputeCommandEncoder", "MTLRenderCommandEncoder", "MTLBlitCommandEncoder",
+                            "MTLCommandEncoder", "MTLCommandBuffer", "MTLCommandQueue" };
+    for (int i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++) {
         Protocol *p = objc_getProtocol(names[i]);
         if (!p) continue;
         for (int req = 1; req >= 0; req--) {

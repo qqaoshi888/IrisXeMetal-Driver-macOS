@@ -278,7 +278,18 @@ void IrisXeFB::readFirmwareLink() {
     setProperty("IrisXe-LinkConfig", rep);
 }
 
-bool IrisXeFB::trainLink(char *report, size_t reportLen, bool finish) {
+// v0.70.49 (issue #1, OLED wake: "CR failed st=0000 adj=11"): careful = a retry. It applies the voltage swing /
+// pre-emphasis the panel asks for (DPCD 0x206/0x207 -> 0x103..) and waits the panel's own EQ interval (DPCD 0x00E)
+// instead of our fixed 0.5 ms. The first try stays as before (panels that train at once see no change).
+static void laneSetFromAdjust(const UInt8 *st, UInt8 n, UInt8 *set) {
+    for (UInt8 l = 0; l < n; l++) {
+        UInt8 a = (UInt8)(st[4 + l / 2] >> ((l & 1) * 4));
+        UInt8 sw = a & 3, pe = (a >> 2) & 3;
+        set[l] = (UInt8)(sw | (sw == 3 ? 0x04 : 0) | (pe << 3) | (pe == 3 ? 0x20 : 0));
+    }
+}
+
+bool IrisXeFB::trainLink(char *report, size_t reportLen, bool finish, bool careful) {
     UInt8 v;
     UInt8 st[6];
     UInt32 tp = readReg(DP_TP_CTL_A_REG);
@@ -297,10 +308,17 @@ bool IrisXeFB::trainLink(char *report, size_t reportLen, bool finish) {
     UInt8 train[5] = { 0x21, 0x00, 0x00, 0x00, 0x00 };   // 0x102..0x106
     auxNativeWrite(0x102, train, 1 + n);
     bool cr = false;
-    for (int i = 0; i < 5 && !cr; i++) {
+    memset(st, 0, sizeof(st));
+    UInt8 lanes[4] = { 0, 0, 0, 0 };
+    for (int i = 0; i < (careful ? 10 : 5) && !cr; i++) {
         IODelay(200);
         if (auxNativeRead(0x202, st, 6) == 6)
             cr = ((st[0] & crMask0) == crMask0) && ((st[1] & crMask1) == crMask1);   // CR done on every lane
+        if (!cr && careful) {                       // v0.70.49: what the panel asks for
+            UInt8 want[4];
+            laneSetFromAdjust(st, n, want);
+            if (memcmp(want, lanes, n)) { memcpy(lanes, want, n); auxNativeWrite(0x103, lanes, n); }
+        }
     }
     if (!cr) {
         snprintf(report, reportLen, "CR failed st=%02x%02x adj=%02x", st[0], st[1], st[4]);
@@ -312,11 +330,21 @@ bool IrisXeFB::trainLink(char *report, size_t reportLen, bool finish) {
     // 3. channel equalization: TPS2
     writeReg(DP_TP_CTL_A_REG, (tp & ~TP_MASK) | TP_PAT2);
     v = 0x22; auxNativeWrite(0x102, &v, 1);
+    UInt32 eqWait = 500;
+    if (careful) {                                  // v0.70.49: TRAINING_AUX_RD_INTERVAL (0: 400 us, k: k * 4 ms)
+        UInt8 iv = 0;
+        if (auxNativeRead(0x00E, &iv, 1) == 1) { iv &= 0x7F; eqWait = iv ? (iv > 4 ? 16000 : iv * 4000u) : 400; }
+    }
     bool eq = false;
-    for (int i = 0; i < 5 && !eq; i++) {
-        IODelay(500);
+    for (int i = 0; i < (careful ? 6 : 5) && !eq; i++) {
+        IODelay(eqWait);
         if (auxNativeRead(0x202, st, 6) == 6)
             eq = ((st[0] & eqMask0) == eqMask0) && ((st[1] & eqMask1) == eqMask1) && (st[2] & 0x01);   // CR+EQ+lock, aligned
+        if (!eq && careful) {
+            UInt8 want[4];
+            laneSetFromAdjust(st, n, want);
+            if (memcmp(want, lanes, n)) { memcpy(lanes, want, n); auxNativeWrite(0x103, lanes, n); }
+        }
     }
 
     // 4. end training: sink pattern off, source idle (-> normal unless the
@@ -338,7 +366,7 @@ bool IrisXeFB::trainLink(char *report, size_t reportLen, bool finish) {
 #define TRANSCONF_A_R        0x70008
 #define TRANS_DDI_FUNC_A_R   0x60400
 
-bool IrisXeFB::retrainFull(char *report, size_t reportLen) {
+bool IrisXeFB::retrainFull(char *report, size_t reportLen, bool careful) {
     UInt32 transconf = readReg(TRANSCONF_A_R);
     UInt32 ddiFunc   = readReg(TRANS_DDI_FUNC_A_R);
     UInt32 ddiBuf    = readReg(DDI_BUF_CTL_A_R);
@@ -363,7 +391,7 @@ bool IrisXeFB::retrainFull(char *report, size_t reportLen) {
     IODelay(600);
 
     char rep[64];
-    bool ok = trainLink(rep, sizeof(rep), false);
+    bool ok = trainLink(rep, sizeof(rep), false, careful);
 
     // --- transcoder back on, then normal pixels ---
     writeReg(TRANS_DDI_FUNC_A_R, ddiFunc | (1u << 31));
@@ -598,7 +626,7 @@ bool IrisXeFB::restoreDisplay(char *report, size_t reportLen) {
         IODelay(600);
         char rep[64];
         bool trained = trainLink(rep, sizeof(rep), false);
-        if (!trained) { IOSleep(5); trained = trainLink(rep, sizeof(rep), false); }
+        if (!trained) { IOSleep(5); trained = trainLink(rep, sizeof(rep), false, true); }   // v0.70.49: careful retry
         STEP(trained ? "trained" : "train", trained);
     }
 
@@ -1020,11 +1048,19 @@ void IrisXeFB::setDisplayPower(UInt32 state) {
             char rep1[96] = "-";
             bool ok = retrainFull(rep1, sizeof(rep1));
             bool first = ok;
-            if (!ok) { IODelay(2000); ok = retrainFull(rep1, sizeof(rep1)); }   // one retry
+            // v0.70.49: retries give the panel more time to wake (OLEDs need longer after D0), write D0 again, and
+            // train carefully (the panel's swing requests and EQ interval)
+            static const UInt32 waitMs[2] = { 50, 150 };
+            for (int r = 0; r < 2 && !ok; r++) {
+                IODelay(waitMs[r] * 1000);
+                auxNativeWrite(0x600, &d0, 1);
+                IODelay(1000);
+                ok = retrainFull(rep1, sizeof(rep1), true);
+            }
             if (!ok) setProperty("IrisXe-LinkTrainFailed", rep1);
             // v0.70.33: logged (issue #1: an OLED stayed black after display sleep, and nothing here was logged)
             LOG("display power %u -> 2: panel D0 (DPCD 0x600 write %s), link retrain %s%s: %s", powerState, w ? "ok" : "FAILED",
-                ok ? "ok" : "FAILED", ok && !first ? " (second try)" : "", rep1);
+                ok ? "ok" : "FAILED", ok && !first ? " (careful retry)" : "", rep1);
         }
         wakeCursor = true;      // re-arm the cursor plane once powerState is 2
 

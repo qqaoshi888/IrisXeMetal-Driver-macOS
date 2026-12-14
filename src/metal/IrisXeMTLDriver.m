@@ -319,7 +319,9 @@ typedef struct { uint32_t type, size; uint32_t groups[3], tpg, gridX, nbuf, kern
 static Class gPipeClass, gComputeClass;
 static Ivar gPipeCode, gPipeInfo, gPipeCodeBuf, gPipeScratch, gPipeCSamp, gComputeState;
 #define XE_INFO_CSAMPLERS(i) (((i) >> 17) & 7u)   // v0.30.1: constexpr samplers (slots 7, 6, ..)
-#define XE_INFO_BUNDLE_ONLY  0x3F0E0000u          // info bits IrisXeCore must not see
+#define XE_INFO_BUNDLE_ONLY  0x3F1E0000u          // info bits IrisXeCore must not see (v0.70.49: + XE_INFO_TGARG)
+#define XE_INFO_TGARG        0x00100000u          // v0.70.49: [[threadgroup(0)]] buffer argument after the static SLM
+#define XE_INFO_SLM(i)       ((i) & 0x1FFFFu)     // static threadgroup memory bytes (<= 65536)
 // v0.29.1: private arrays: per lane info bits 29:24 * 16 bytes, for every
 // hardware thread id (12 bits from sr0) x 8 lanes, bound at buffer slot 5
 #define XE_INFO_PRIVATE(i)  ((((i) >> 24) & 0x3Fu) * 16u)
@@ -339,7 +341,8 @@ static bool gDesktopIOSCopy;                            // v0.51.25: set by desk
 static bool gDesktopNoBatch;                            // v0.51.35: "nobatch" (v0.51.37: the default)
 static bool gDesktopBatch;                              // v0.51.37: "batch": batched draws again
 #include "IrisXeMTLTexture.inc"                        // milestone 4: textures, samplers
-typedef struct { id pipe; id buf[31]; NSUInteger off[31]; id tex[XE_MAX_TEX]; id samp[XE_MAX_SAMP]; } XeComputeState;
+typedef struct { id pipe; id buf[31]; NSUInteger off[31]; id tex[XE_MAX_TEX]; id samp[XE_MAX_SAMP];
+                 NSUInteger tgLen; } XeComputeState;   // v0.70.49: tgLen = setThreadgroupMemoryLength at index 0
 
 static id xe_newComputePipelineWithKernel(id self, SEL _cmd, NSData *code) {
     if (!code.length || (code.length & 3) || code.length > 3968) return nil;   // IrisXeCore 0.26+: 3968 bytes (older: 2048)
@@ -570,7 +573,7 @@ static void xe_pipeDealloc(id self, SEL _cmd) {
 }
 static NSUInteger xe_pipeMaxTPG(id self, SEL _cmd) { return XE_MAX_TPG; }
 static uint32_t pipeInfo(id p) { return p ? *(uint32_t *)((char *)p + ivar_getOffset(gPipeInfo)) : 0; }
-static NSUInteger xe_pipeTGMem(id self, SEL _cmd) { return pipeInfo(self) & 0x00FFFFFFu; }
+static NSUInteger xe_pipeTGMem(id self, SEL _cmd) { return XE_INFO_SLM(pipeInfo(self)); }
 static NSUInteger xe_pipeWidth(id self, SEL _cmd)  { return 8; }
 static NSUInteger xe_zero(id self, SEL _cmd)       { return 0; }
 
@@ -662,10 +665,11 @@ static void xe_setSamplers(id self, SEL _cmd, id const *ss, NSRange r) {
     for (NSUInteger i = 0; i < r.length; i++) xe_setSampler(self, _cmd, ss[i], r.location + i);
 }
 static void xe_setSamplerClamp(id self, SEL _cmd, id s, float lo, float hi, NSUInteger idx) { xe_setSampler(self, _cmd, s, idx); }
-// 3f: kernels with [[threadgroup(n)]] buffer arguments are refused by our
-// compiler for now (threadgroup arrays inside the kernel work), so the length is only logged
+// 3f / v0.70.49: [[threadgroup(0)]] buffer arguments: the compiler puts that memory after the kernel's own threadgroup
+// arrays; the length set here is added at dispatch. Other indices are not supported yet (only logged).
 static void xe_setTGMemLength(id self, SEL _cmd, NSUInteger len, NSUInteger idx) {
-    os_log(gLog, "IrisXeMTL: setThreadgroupMemoryLength %lu at %lu (threadgroup arguments not supported yet)",
+    if (idx == 0) { cstate(self)->tgLen = (len + 15) & ~(NSUInteger)15; return; }
+    os_log(gLog, "IrisXeMTL: setThreadgroupMemoryLength %lu at %lu (only index 0 is supported yet)",
            (unsigned long)len, (unsigned long)idx);
 }
 static void dispatchCommon(id self, MTLSize groups, MTLSize tpg, NSUInteger gridX, NSUInteger gridY, NSUInteger gridZ) {
@@ -722,7 +726,13 @@ static void dispatchCommon(id self, MTLSize groups, MTLSize tpg, NSUInteger grid
         k->tpgH = (uint32_t)tpg.height; k->tpgD = (uint32_t)tpg.depth;
         k->gridY = (uint32_t)gridY; k->gridZ = (uint32_t)gridZ;
         k->nbuf = nb; k->kernelDW = (uint32_t)(code.length / 4);
-        k->info = pipeInfo(st->pipe) & ~XE_INFO_BUNDLE_ONLY;   // private size / constexpr samplers: bundle only
+        uint32_t pinfo = pipeInfo(st->pipe);
+        k->info = pinfo & ~XE_INFO_BUNDLE_ONLY;   // private size / constexpr samplers: bundle only
+        if (pinfo & XE_INFO_TGARG) {               // v0.70.49: static arrays (16-byte aligned) + the threadgroup argument
+            uint32_t slm = ((XE_INFO_SLM(pinfo) + 15) & ~15u) + (uint32_t)st->tgLen;
+            if (slm > 65536) { os_log_error(gLog, "IrisXeMTL: threadgroup memory %u bytes > 64 KB", slm); slm = 65536; }
+            k->info = (k->info & ~0x1FFFFu) | slm;
+        }
         if (codeBuf) {
             k->info |= XE_INFO_CODE_IN_BUFFER;
             k->codeVA = ((uint64_t (*)(id, SEL))objc_msgSend)(codeBuf, sel_registerName("gpuAddress"));
@@ -1383,6 +1393,19 @@ static void xe_register(void) {
         class_addProtocol(gBufClass, @protocol(MTLBuffer));   // v0.51.15: Metal Performance Shaders checks conformsToProtocol
         objc_registerClassPair(gBufClass);
     } else os_log_error(gLog, "IrisXeMTL: MTLIOAccelBuffer not found");
+    // v0.70.49: a method our pipeline / encoder / command buffer classes don't have was an "unrecognized selector"
+    // exception: the app crashed (Core Image in WhatsApp and Photos, CIMetalRenderToTextures, #9). Now it is logged
+    // once ("MISSING -[class selector] -> returns 0") and returns 0, as textures and buffers already did.
+    {
+        Class cs[] = { gPipeClass, gComputeClass, gBlitClass, gCmdBufClass, gQueueClass, gRPipeClass, gRenderClass, gDSSClass };
+        for (size_t i = 0; i < sizeof(cs) / sizeof(cs[0]); i++) {
+            Class k = cs[i];
+            if (!k || class_getInstanceMethod(k, sel_registerName("forwardInvocation:")) !=
+                      class_getInstanceMethod([NSObject class], sel_registerName("forwardInvocation:"))) continue;
+            class_addMethod(k, sel_registerName("methodSignatureForSelector:"), (IMP)xe_texSig, "@24@0:8:16");
+            class_addMethod(k, sel_registerName("forwardInvocation:"), (IMP)xe_texForward, "v24@0:8@16");
+        }
+    }
     // Metal checks [device conformsToProtocol:@protocol(MTLDevice)] before it
     // adds a GPU (v0.18.0 failed exactly there). Apple's drivers declare
     // MTLDeviceSPI (which includes MTLDevice); we declare both.
