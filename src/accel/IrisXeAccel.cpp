@@ -66,7 +66,19 @@ void IrisXeAccelerator::note(const char *step, bool ok) {
 
 // ---------------------------------------------------------------- IOService
 
+// v0.70.51: a boot where IrisXeCore's own copy of the accelerator runs (the OpenCore USB-stick test of the 0.72.x
+// "full driver in IrisXeCore": GPU property irisxe-corefb, or boot-arg -irisxecorefb,;
+// that IrisXeCore publishes IOResources "IrisXe-CoreFB"): this kext stays out. Normal boots: nothing changes.
+static bool coreThisBoot(IOService *gpu) {
+    if (PE_parse_boot_argn("-irisxecorefb", nullptr, 0)) return true;
+    if (gpu && gpu->getProperty("irisxe-corefb")) return true;
+    if (IOService *r = IOService::getResourceService())
+        if (OSBoolean *b = OSDynamicCast(OSBoolean, r->getProperty("IrisXe-CoreFB"))) return b->isTrue();
+    return false;   // (not the one-shot NVRAM irisxe-coretest: a main IrisXeCore never clears it)
+}
+
 IOService *IrisXeAccelerator::probe(IOService *provider, SInt32 *score) {
+    if (coreThisBoot(provider)) { IOLog("IrisXeAccel: v%s not starting: IrisXeCore runs the accelerator this boot\n", KEXT_VERSION); return nullptr; }
     if (!PE_parse_boot_argn("-irisxeaccel", nullptr, 0)) return nullptr;
     if (PE_parse_boot_argn("-irisxeoff", nullptr, 0)) return nullptr;
     return IOGraphicsAccelerator2::probe(provider, score);
@@ -155,12 +167,15 @@ bool IrisXeAccelerator::start(IOService *provider) {
     if (PE_parse_boot_argn("-irisxeaccelreg", nullptr, 0)) {
         registerService();
         note("registered", true);
-    } else if (version_major >= 25 && !PE_parse_boot_argn("-irisxenotahoereg", nullptr, 0)) {
+    } else if (!PE_parse_boot_argn("-irisxenotahoereg", nullptr, 0) && !PE_parse_boot_argn("-irisxenoaccelreg", nullptr, 0)) {
+        // v0.70.51: on Sequoia too. 15 Dec: a Sequoia boot without -irisxeaccelreg left the accelerator
+        // "!registered, !matched" as on Tahoe - Metal never loaded our bundle, CPU-drawn desktop. Every working
+        // Sequoia setup had -irisxeaccelreg, so registering is now the default everywhere.
         // v0.70.33: on Sequoia Apple's family publishes the accelerator by itself; on macOS 26 Tahoe it stays
         // "!registered, !matched" (issue #8: GPUWrangler accel 0x0, Metal knows 0 devices, CPU desktop). Tahoe testers
         // with -irisxeaccelreg got the GPU desktop, so Tahoe registers it by default. -irisxenotahoereg: old behaviour.
         registerService();
-        note("registered (Tahoe)", true);
+        note(version_major >= 25 ? "registered (Tahoe)" : "registered (default)", true);
     }
     // v0.40.0: tell WindowServer that the display (IrisXeFB) is driven by this accelerator, so that
     // MTLCreateSystemDefaultDevice (the main display's GPU) returns our device. Experimental: WindowServer

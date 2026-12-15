@@ -1221,7 +1221,19 @@ bool IrisXeFB::discoverFramebuffer() {
 
 // ---------------------------------------------------------------- IOService
 
+// v0.70.51: a boot where IrisXeCore's own copy of the display driver runs (the OpenCore USB-stick test of the 0.72.x
+// "full driver in IrisXeCore": GPU property irisxe-corefb, or boot-arg -irisxecorefb,;
+// that IrisXeCore publishes IOResources "IrisXe-CoreFB"): this kext stays out. Normal boots: nothing changes.
+static bool coreFBThisBoot(IOService *gpu) {
+    if (PE_parse_boot_argn("-irisxecorefb", nullptr, 0)) return true;
+    if (gpu && gpu->getProperty("irisxe-corefb")) return true;
+    if (IOService *r = IOService::getResourceService())
+        if (OSBoolean *b = OSDynamicCast(OSBoolean, r->getProperty("IrisXe-CoreFB"))) return b->isTrue();
+    return false;   // (not the one-shot NVRAM irisxe-coretest: a main IrisXeCore never clears it)
+}
+
 IOService *IrisXeFB::probe(IOService *provider, SInt32 *score) {
+    if (coreFBThisBoot(provider)) { IOLog("IrisXeFB: v%s not starting: IrisXeCore runs the display this boot\n", KEXT_VERSION); return nullptr; }
     if (!OSDynamicCast(IOPCIDevice, provider)) return nullptr;
     if (PE_parse_boot_argn("-irisxeoff", nullptr, 0)) return nullptr;
     if (!PE_parse_boot_argn("-irisxefb", nullptr, 0)) return nullptr;
@@ -1272,6 +1284,7 @@ static int nvStep(IORegistryEntry *opt) {
 }
 
 IOService *IrisXeIntelFB::probe(IOService *provider, SInt32 *score) {
+    if (coreFBThisBoot(provider)) return nullptr;        // v0.70.51: IrisXeCore's copy runs the display (stick test)
     bool once = false, test = false;
     IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane);
     if (opt) {

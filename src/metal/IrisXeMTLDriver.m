@@ -402,6 +402,7 @@ static bool regCopyString(CFStringRef key, char *out, size_t outLen) {
     if (!match || !get || !prop || !rel) return false;
     CFMutableDictionaryRef m = match("IrisXeAccelerator");
     uint32_t svc = m ? get(0, m) : 0;
+    if (!svc) { m = match("IrisXeCoreAccelerator"); svc = m ? get(0, m) : 0; }   // v0.70.51: IrisXeCore's copy (stick test)
     if (!svc) return false;
     bool ok = false;
     CFTypeRef v = prop(svc, key, kCFAllocatorDefault, 0);
@@ -1185,6 +1186,7 @@ static bool videoTestThisBoot(void) {
     if (!match || !get || !prop || !rel) return r;
     CFMutableDictionaryRef m = match("IrisXeAccelerator");
     uint32_t svc = m ? get(0, m) : 0;          // consumes m
+    if (!svc) { m = match("IrisXeCoreAccelerator"); svc = m ? get(0, m) : 0; }   // v0.70.51: IrisXeCore's copy (stick test)
     if (svc) {
         CFTypeRef v = prop(svc, CFSTR("IODVDBundleName"), kCFAllocatorDefault, 0);
         if (v) { r = 1; CFRelease(v); }
