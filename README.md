@@ -2,7 +2,7 @@
 
 An open-source macOS driver for Intel Tiger Lake Iris Xe graphics (PCI ID `8086:9a49`) on Hackintosh laptops. It is built for macOS Sequoia and designed to stay compatible with Tahoe. Apple never made a driver for this GPU, so this one is built from Intel's public documentation and the open-source Linux driver.
 
-What is left and how to help: [ROADMAP.md](ROADMAP.md) · [CONTRIBUTING.md](CONTRIBUTING.md). Builds are started by hand by the maintainer (Actions → IrisXe build).
+How the driver works, its source and where it stands: [doc/](doc/README.md). What is left and how to help: [ROADMAP.md](ROADMAP.md) · [CONTRIBUTING.md](CONTRIBUTING.md). Builds are started by hand by the maintainer (Actions → IrisXe build).
 
 ☕ Support the project: https://buymeacoffee.com/zep245
 
