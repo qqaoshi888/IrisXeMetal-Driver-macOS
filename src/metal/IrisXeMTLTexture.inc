@@ -532,10 +532,23 @@ static void iosCopy(XeTex *x, bool toSurface) {
     // v0.70.52 (#9, Photos viewer blank): what each copy between a copied IOSurface texture and its surface does
     // v0.70.53 (MaxGivno: the 60 lines were used up by the thumbnails before the viewer opened): own budgets for copy in
     // and copy out, and a separate larger one for multi-plane surfaces (Core Image's YUV destinations, formats 10 / 30)
-    static volatile int32_t saidIn, saidOut, saidPlanes;
-    volatile int32_t *ctr = IOSurfaceGetPlaneCount(s) >= 2 ? &saidPlanes : toSurface ? &saidOut : &saidIn;
-    int32_t cap = ctr == &saidPlanes ? 400 : 100;
-    bool tell = *ctr < cap && __sync_add_and_fetch(ctr, 1) <= cap;
+    // v0.70.54: per surface and direction: the first 3 copies in and 3 copies out of every IOSurface (1024 surfaces),
+    // so the viewer's surfaces are logged even after hundreds of thumbnails (v0.70.53's 400 were gone by then)
+    bool tell = false;
+    {
+        static uint32_t ids[1024]; static uint8_t nIn[1024], nOut[1024]; static int n;
+        static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+        uint32_t sid = IOSurfaceGetID(s) * 8 + (uint32_t)(x->iosPlane & 7);
+        pthread_mutex_lock(&m);
+        int i = 0;
+        for (; i < n; i++) if (ids[i] == sid) break;
+        if (i == n && n < 1024) { ids[n] = sid; nIn[n] = nOut[n] = 0; n++; }
+        if (i < n) {
+            uint8_t *c = toSurface ? &nOut[i] : &nIn[i];
+            if (*c < 3) { (*c)++; tell = true; }
+        }
+        pthread_mutex_unlock(&m);
+    }
     IOReturn lk = IOSurfaceLock(s, opts, NULL);
     if (lk != kIOReturnSuccess) {
         if (tell) os_log_error(gLog, "IrisXeMTL: IOSurface %u copy %{public}s: lock FAILED 0x%x", IOSurfaceGetID(s),

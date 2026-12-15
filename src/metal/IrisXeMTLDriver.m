@@ -318,6 +318,7 @@ typedef struct { uint32_t type, size; uint32_t groups[3], tpg, gridX, nbuf, kern
 #define XE_MAX_TPG 512
 static Class gPipeClass, gComputeClass;
 static Ivar gPipeCode, gPipeInfo, gPipeCodeBuf, gPipeScratch, gPipeCSamp, gComputeState;
+static Ivar gPipeName;     // v0.70.54 (#9): the kernel's name, for per-kernel dispatch logging
 static Ivar gPipeTexMap;   // v0.70.52: 4 x (0x80000000 | Metal texture index << 8 | binding table slot)
 // v0.70.53: 12 entries; bits 29-30: 0 texture, 1 buffer, 2 sampler (texmap / bufmap / sampmap in the compile log);
 // entry 12: textures the kernel may write (texwrite), 0x80000000 | slot mask
@@ -505,6 +506,7 @@ static id compileFunction(id dev, id fn, NSError **err) {
         }
         if (pipe) *(uint32_t *)((char *)pipe + ivar_getOffset(gPipeInfo)) = info;   // 3f: threadgroup memory, barriers
         if (pipe) memcpy((char *)pipe + ivar_getOffset(gPipeCSamp), csamp, sizeof(csamp));
+        if (pipe) snprintf((char *)pipe + ivar_getOffset(gPipeName), 64, "%s", name.UTF8String ?: "?");   // v0.70.54
         if (pipe && r == 0) {                       // v0.70.52: "texmap 64>7": texture 64 is read from slot 7
             uint32_t *tm = (uint32_t *)((char *)pipe + ivar_getOffset(gPipeTexMap));
             int nm = 0;
@@ -700,6 +702,57 @@ static void xe_setTGMemLength(id self, SEL _cmd, NSUInteger len, NSUInteger idx)
     os_log(gLog, "IrisXeMTL: setThreadgroupMemoryLength %lu at %lu (only index 0 is supported yet)",
            (unsigned long)len, (unsigned long)idx);
 }
+// v0.70.54 (#9): per-kernel-name logging budget (first 3 dispatches of each name, 256 names)
+static bool dispatchLogBudget(const char *name) {
+    static char names[256][48]; static uint8_t cnt[256]; static int n;
+    static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    bool ok = false;
+    pthread_mutex_lock(&m);
+    int i = 0;
+    for (; i < n; i++) if (!strncmp(names[i], name, 47)) break;
+    if (i == n && n < 256) { snprintf(names[n], 48, "%s", name); cnt[n] = 0; n++; }
+    if (i < n && cnt[i] < 3) { cnt[i]++; ok = true; }
+    pthread_mutex_unlock(&m);
+    return ok;
+}
+static void texKind(XeTex *x, char *out, size_t n) {
+    if (x->ios) snprintf(out, n, "IOSurface %u plane %lu (%s)", IOSurfaceGetID(x->ios), (unsigned long)x->iosPlane,
+                         x->iosDirect ? "in place" : "copied");
+    else if (x->srcBuf) snprintf(out, n, "texture on a buffer (own copy)");
+    else if (x->onBuffer) snprintf(out, n, "texture on a buffer");
+    else snprintf(out, n, "texture%s", x->tiledColor ? " (tiled)" : "");
+}
+// 64 samples of a texture's first level as the CPU sees it now: how many pixels are not zero
+static const char *texSampleText(XeTex *x) {
+    static __thread char out[96];
+    const uint8_t *base = NULL; size_t pitch = 0; bool locked = false;
+    if (x->ios && x->iosDirect) {
+        if (IOSurfaceLock(x->ios, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) { snprintf(out, sizeof(out), "IOSurface lock failed"); return out; }
+        locked = true;
+        bool planes = IOSurfaceGetPlaneCount(x->ios) > 0;
+        base = planes ? IOSurfaceGetBaseAddressOfPlane(x->ios, x->iosPlane) : IOSurfaceGetBaseAddress(x->ios);
+        pitch = planes ? IOSurfaceGetBytesPerRowOfPlane(x->ios, x->iosPlane) : IOSurfaceGetBytesPerRow(x->ios);
+    } else if (x->buf && !x->tiledColor) {
+        base = ((uint8_t *(*)(id, SEL))objc_msgSend)(x->buf, sel_registerName("contents"));
+        if (base) base += x->bufOff;
+        pitch = x->pitch;
+    }
+    if (!base || !pitch || !x->width || !x->height || x->bpp == 0) {
+        snprintf(out, sizeof(out), "%s", x->tiledColor ? "tiled: not sampled" : "no CPU view: not sampled");
+    } else {
+        unsigned nz = 0;
+        for (unsigned i = 0; i < 64; i++) {
+            size_t yy = (x->height - 1) * (i / 8) / 7, xx = (x->width - 1) * (i % 8) / 7;
+            const uint8_t *px = base + yy * pitch + xx * x->bpp;
+            bool any = false;
+            for (NSUInteger b = 0; b < x->bpp && b < 16; b++) any |= px[b] != 0;
+            nz += any;
+        }
+        snprintf(out, sizeof(out), "%u/64 samples not zero", nz);
+    }
+    if (locked) IOSurfaceUnlock(x->ios, kIOSurfaceLockReadOnly, NULL);
+    return out;
+}
 static void dispatchCommon(id self, MTLSize groups, MTLSize tpg, NSUInteger gridX, NSUInteger gridY, NSUInteger gridZ) {
     XeComputeState *st = cstate(self);
     NSData *code = st->pipe ? *(id *)((char *)st->pipe + ivar_getOffset(gPipeCode)) : nil;
@@ -806,16 +859,40 @@ static void dispatchCommon(id self, MTLSize groups, MTLSize tpg, NSUInteger grid
         id t = texs[i];
         if (!t || object_getClass(t) != gTexClass) continue;
         XeTex *x = tex(t);
-        bool usageW = (x->usage & MTLTextureUsageShaderWrite) != 0, kernW = (wr >> i) & 1;
-        if (x->ios && !x->iosDirect) {
-            static volatile int32_t said;
-            if (said < 300 && __sync_add_and_fetch(&said, 1) <= 300)
-                os_log(gLog, "IrisXeMTL: dispatch slot %d: IOSurface %u plane %lu texture %lux%lu format %lu usage 0x%lx (shader write %d), kernel writes it %d -> %{public}s",
-                       i, IOSurfaceGetID(x->ios), (unsigned long)x->iosPlane, (unsigned long)x->width, (unsigned long)x->height,
-                       (unsigned long)x->format, (unsigned long)x->usage, (int)usageW, (int)kernW,
-                       (usageW || kernW) ? "copied out when the command buffer completes" : "NOT copied out");
+        if ((x->usage & MTLTextureUsageShaderWrite) || ((wr >> i) & 1)) markIOS(cb, t);
+    }
+    // v0.70.54 (#9, MaxGivno: Core Image's YUV planes are only sources; the kernel writes slot 0, which v0.70.53 did not
+    // show): the first 3 dispatches of every kernel name describe EVERY texture slot, and after the GPU finishes, what
+    // the kernel wrote is sampled (64 points: how many are not zero). Per-name budgets, so thumbnails can't use them up.
+    const char *kname = (const char *)st->pipe + ivar_getOffset(gPipeName);
+    if (k && dispatchLogBudget(kname)) {
+        for (int i = 0; i < XE_MAX_TEX; i++) {
+            id t = texs[i];
+            if (!t || object_getClass(t) != gTexClass) continue;
+            XeTex *x = tex(t);
+            char kind[96];
+            texKind(x, kind, sizeof(kind));
+            os_log(gLog, "IrisXeMTL: %{public}s dispatch slot %d: %{public}s %lux%lu format %lu usage 0x%lx storage %lu%{public}s",
+                   kname, i, kind, (unsigned long)x->width, (unsigned long)x->height, (unsigned long)x->format,
+                   (unsigned long)x->usage, (unsigned long)x->storage, ((wr >> i) & 1) ? " - the kernel WRITES it" : "");
         }
-        if (usageW || kernW) markIOS(cb, t);
+        if (wr) {
+            NSMutableArray *outs = [NSMutableArray array];
+            for (int i = 0; i < XE_MAX_TEX; i++) if (((wr >> i) & 1) && texs[i] && object_getClass(texs[i]) == gTexClass) [outs addObject:texs[i]];
+            char nm[64]; snprintf(nm, sizeof(nm), "%s", kname);
+            NSString *kn = [NSString stringWithUTF8String:nm];
+            [outs retain]; [kn retain];
+            ((void (*)(id, SEL, id))objc_msgSend)(cb, sel_registerName("addCompletedHandler:"), ^(id b) {
+                for (id u in outs) {
+                    XeTex *x = tex(u);
+                    char kind[96]; texKind(x, kind, sizeof(kind));
+                    os_log(gLog, "IrisXeMTL: %{public}s after the GPU: %{public}s %lux%lu format %lu: %{public}s",
+                           kn.UTF8String, kind, (unsigned long)x->width, (unsigned long)x->height, (unsigned long)x->format,
+                           texSampleText(x));
+                }
+                [outs release]; [kn release];
+            });
+        }
     }
     os_log(gLog, "IrisXeMTL: dispatch %lu groups x %lu threads (grid %lu), %d buffers -> command %p",
            (unsigned long)groups.width, (unsigned long)tpg.width, (unsigned long)gridX, nb, k);
@@ -1400,6 +1477,7 @@ static void xe_register(void) {
         class_addIvar(gPipeClass, "_scratch", sizeof(id), 3, "@");
         class_addIvar(gPipeClass, "_csamp", 4 * sizeof(uint64_t), 3, "[4Q]");
         class_addIvar(gPipeClass, "_texmap", (XE_REMAP_N + 1) * sizeof(uint32_t), 2, "[13I]");
+        class_addIvar(gPipeClass, "_fname", 64, 0, "[64c]");
         class_addMethod(gPipeClass, sel_registerName("staticThreadgroupMemoryLength"), (IMP)xe_pipeTGMem, "Q16@0:8");
         class_addProtocol(gPipeClass, @protocol(MTLComputePipelineState));
         objc_registerClassPair(gPipeClass);
@@ -1409,6 +1487,7 @@ static void xe_register(void) {
         gPipeScratch = class_getInstanceVariable(gPipeClass, "_scratch");
         gPipeCSamp = class_getInstanceVariable(gPipeClass, "_csamp");
         gPipeTexMap = class_getInstanceVariable(gPipeClass, "_texmap");
+        gPipeName = class_getInstanceVariable(gPipeClass, "_fname");
     }
     Class gen = esup ? class_getSuperclass(esup) : Nil;   // Apple's generic MTLIOAccel encoder
     gComputeClass = gen ? objc_allocateClassPair(gen, "IrisXeMTLComputeCommandEncoder", 0) : Nil;
