@@ -96,10 +96,14 @@ After the restart, the GPU draws the desktop.
 Required:
 
 ```
--irisxefb -irisxegpu -irisxeaccel -irisxemetal
+-irisxefb -irisxegpu -irisxeaccel -irisxecompute -irisxeaccelreg -irisxemetal
 ```
 
-Keep your other boot-args in front, for example `keepsyms=1 -irisxefb -irisxegpu -irisxeaccel -irisxemetal`.
+Keep your other boot-args in front, for example `keepsyms=1 amfi_get_out_of_my_way=0x1 amfi=0x80 -irisxefb -irisxegpu -irisxeaccel -irisxecompute -irisxeaccelreg -irisxemetal`.
+
+- `-irisxecompute`: GPU compute (blur, glass, Core Image). Without it the desktop is not smooth.
+- `-irisxeaccelreg`: publishes the accelerator so that macOS loads the Metal driver. Up to v0.70.50 it is needed on **Sequoia too** (without it: accelerator `!registered`, no Metal, CPU-drawn desktop); from v0.70.51 it is the default and harmless to keep.
+- After a boot without the GPU desktop, the next boot is a CPU-drawn desktop **once** (safety net); restart once more.
 
 **AMFI boot-args are needed for the GPU desktop:** `amfi_get_out_of_my_way=0x1 amfi=0x80`. WindowServer is an Apple platform program and only loads libraries signed by Apple; without these it rejects `IrisXeMTLDriver.bundle` ("mapping process is a platform binary, but mapped file is not") and restarts in a loop (tested on Tahoe 26.7.3 with AMFIPass, issue #8). Side effect: privacy prompts (microphone, camera) are not shown for some apps; add those permissions by hand.
 
