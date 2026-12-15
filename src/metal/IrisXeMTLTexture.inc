@@ -529,7 +529,15 @@ static void iosCopy(XeTex *x, bool toSurface) {
     IOSurfaceRef s = x ? x->ios : NULL;
     if (!s || x->iosDirect) return;                          // v0.50.0: nothing to copy
     uint32_t opts = toSurface ? 0 : kIOSurfaceLockReadOnly;
-    if (IOSurfaceLock(s, opts, NULL) != kIOReturnSuccess) return;
+    // v0.70.52 (#9, Photos viewer blank): what each copy between a copied IOSurface texture and its surface does
+    static volatile int32_t said;
+    bool tell = said < 60 && __sync_add_and_fetch(&said, 1) <= 60;
+    IOReturn lk = IOSurfaceLock(s, opts, NULL);
+    if (lk != kIOReturnSuccess) {
+        if (tell) os_log_error(gLog, "IrisXeMTL: IOSurface %u copy %{public}s: lock FAILED 0x%x", IOSurfaceGetID(s),
+                               toSurface ? "out (GPU -> surface)" : "in (surface -> GPU)", lk);
+        return;
+    }
     bool planes = IOSurfaceGetPlaneCount(s) > 0;
     uint8_t *sb = planes ? IOSurfaceGetBaseAddressOfPlane(s, x->iosPlane) : IOSurfaceGetBaseAddress(s);
     size_t sbpr = planes ? IOSurfaceGetBytesPerRowOfPlane(s, x->iosPlane) : IOSurfaceGetBytesPerRow(s);
@@ -541,7 +549,21 @@ static void iosCopy(XeTex *x, bool toSurface) {
             if (toSurface) memcpy(sb + y * sbpr, tb + y * x->pitch, rb);
             else memcpy(tb + y * x->pitch, sb + y * sbpr, rb);
         }
-    }
+        if (tell) {                                   // 64 samples of what was copied: all zero = blank image
+            const uint8_t *d = toSurface ? sb : tb;
+            size_t dp = toSurface ? sbpr : x->pitch;
+            unsigned nz = 0;
+            for (unsigned i = 0; i < 64 && rows && rb >= 4; i++) {
+                size_t yy = (rows - 1) * (i / 8) / 7, xx = ((rb / 4) - 1) * (i % 8) / 7 * 4;
+                const uint8_t *px = d + yy * dp + xx;
+                if (px[0] | px[1] | px[2] | px[3]) nz++;
+            }
+            os_log(gLog, "IrisXeMTL: IOSurface %u copy %{public}s: %zux%lu format %lu (surface %zu rows, pitch %zu; texture pitch %lu), %zu rows of %zu bytes, %u/64 samples not zero",
+                   IOSurfaceGetID(s), toSurface ? "out (GPU -> surface)" : "in (surface -> GPU)",
+                   (size_t)x->width, (unsigned long)x->height, (unsigned long)x->format, sh, sbpr, (unsigned long)x->pitch,
+                   rows, rb, nz);
+        }
+    } else if (tell) os_log_error(gLog, "IrisXeMTL: IOSurface %u copy: no memory (surface %p, texture %p)", IOSurfaceGetID(s), sb, tb);
     IOSurfaceUnlock(s, opts, NULL);
 }
 static id xe_newTexture(id self, SEL _cmd, id desc);
@@ -630,6 +652,12 @@ static void markIOS(id cb, id t) {
     XeTex *x = t && object_getClass(t) == gTexClass ? tex(t) : NULL;
     if (x && x->srcBuf) x->srcWritten = true;   // v0.51.31: GPU-written from now on: no refresh from the buffer
     if (!x || !x->ios || x->iosDirect || !cb) return;
+    if (!x->iosWritten) {                                           // v0.70.52 (#9): from now on never copied in again
+        static volatile int32_t said;
+        if (said < 40 && __sync_add_and_fetch(&said, 1) <= 40)
+            os_log(gLog, "IrisXeMTL: IOSurface %u texture %lux%lu format %lu: written by this process's GPU work - copied out when the command buffer completes, no longer copied in",
+                   IOSurfaceGetID(x->ios), (unsigned long)x->width, (unsigned long)x->height, (unsigned long)x->format);
+    }
     x->iosWritten = true;                                           // v0.51.24: ours from now on (copied out, not in)
     NSMutableArray *a = objc_getAssociatedObject(cb, &gIOSKey);
     if (!a) {

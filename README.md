@@ -8,7 +8,7 @@ What is left and how to help: [ROADMAP.md](ROADMAP.md) · [CONTRIBUTING.md](CONT
 
 ## Progress
 
-Rough estimates, updated with each build (v0.70.51):
+Rough estimates, updated with each build (v0.70.52):
 
 ```
 Display (panel, HiDPI, EDID)       ████████████████████ 100%
@@ -143,6 +143,8 @@ Useful extras:
 | `-irisxenoreset` | No automatic GPU reset after a hang |
 | `-irisxenosleep` | Blocks system sleep |
 | `-irisxenostageb` | Display sleep only turns the backlight off |
+| `-irisxeoleddoze` | Display sleep leaves the panel on (OLED doze; automatic on the Samsung ATNA56XG04-0 and panels without a PWM backlight) |
+| `-irisxenooleddoze` | Turns the OLED doze off (full display sleep: backlight off, panel D3) |
 | `-irisxenorestore` | No display rebuild after system sleep |
 | `-irisxenobl` / `-irisxenobldelay` | No backlight control / no backlight start-up delay |
 | `-irisxenodpms` | Display power states not sent to the panel |

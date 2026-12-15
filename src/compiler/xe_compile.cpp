@@ -315,6 +315,88 @@ static void constGlobalLoads(LLVMValueRef entry) {
     }
 }
 
+// v0.70.52 (Notes: "load of [4 x <4 x float>]"): a load or store of a whole array or struct of numbers / vectors
+// (a float4x4 as [4 x <4 x float>], a small struct copied at once) -> one load or store per element, with the
+// aggregate put together (insertvalue) or taken apart (extractvalue) around them. Our loads and stores are per
+// scalar / vector; aggregate values themselves (insertvalue / extractvalue) are already handled.
+static bool aggLeavesOK(llvm::Type *t, unsigned &n) {
+    if (auto *a = llvm::dyn_cast<llvm::ArrayType>(t)) {
+        for (uint64_t i = 0; i < a->getNumElements(); i++) if (!aggLeavesOK(a->getElementType(), n)) return false;
+        return a->getNumElements() > 0;
+    }
+    if (auto *st = llvm::dyn_cast<llvm::StructType>(t)) {
+        if (st->isOpaque() || st->getNumElements() == 0) return false;
+        for (llvm::Type *e : st->elements()) if (!aggLeavesOK(e, n)) return false;
+        return true;
+    }
+    llvm::Type *s = t->isVectorTy() ? llvm::cast<llvm::VectorType>(t)->getElementType() : t;
+    if (!(s->isIntegerTy() || s->isFloatTy() || s->isHalfTy())) return false;
+    return ++n <= 64;
+}
+static llvm::Value *aggLoad(llvm::IRBuilder<> &B, llvm::Type *t, llvm::Value *ptr, llvm::LoadInst *L,
+                            std::vector<unsigned> &path, llvm::Value *agg, llvm::Type *top) {
+    unsigned n = t->isArrayTy() ? (unsigned)t->getArrayNumElements() : t->isStructTy() ? t->getStructNumElements() : 0;
+    if (!n) {
+        std::vector<llvm::Value *> ix{ B.getInt32(0) };
+        for (unsigned k : path) ix.push_back(B.getInt32(k));
+        llvm::Value *g = B.CreateInBoundsGEP(top, ptr, ix);
+        llvm::LoadInst *e = B.CreateLoad(t, g);
+        e->setVolatile(L->isVolatile());
+        return B.CreateInsertValue(agg, e, path);
+    }
+    for (unsigned i = 0; i < n; i++) {
+        llvm::Type *et = t->isArrayTy() ? t->getArrayElementType() : t->getStructElementType(i);
+        path.push_back(i);
+        agg = aggLoad(B, et, ptr, L, path, agg, top);
+        path.pop_back();
+    }
+    return agg;
+}
+static void aggStore(llvm::IRBuilder<> &B, llvm::Type *t, llvm::Value *ptr, llvm::StoreInst *S, llvm::Value *v,
+                     std::vector<unsigned> &path, llvm::Type *top) {
+    unsigned n = t->isArrayTy() ? (unsigned)t->getArrayNumElements() : t->isStructTy() ? t->getStructNumElements() : 0;
+    if (!n) {
+        std::vector<llvm::Value *> ix{ B.getInt32(0) };
+        for (unsigned k : path) ix.push_back(B.getInt32(k));
+        llvm::Value *g = B.CreateInBoundsGEP(top, ptr, ix);
+        llvm::StoreInst *e = B.CreateStore(B.CreateExtractValue(v, path), g);
+        e->setVolatile(S->isVolatile());
+        return;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        llvm::Type *et = t->isArrayTy() ? t->getArrayElementType() : t->getStructElementType(i);
+        path.push_back(i);
+        aggStore(B, et, ptr, S, v, path, top);
+        path.pop_back();
+    }
+}
+static void splitAggMemOps(LLVMValueRef entry) {
+    llvm::Function *F = llvm::unwrap<llvm::Function>(entry);
+    if (!F || F->isDeclaration()) return;
+    std::vector<llvm::Instruction *> work;
+    for (llvm::BasicBlock &B : *F)
+        for (llvm::Instruction &I : B) {
+            llvm::Type *t = nullptr;
+            if (auto *L = llvm::dyn_cast<llvm::LoadInst>(&I)) t = L->getType();
+            else if (auto *S = llvm::dyn_cast<llvm::StoreInst>(&I)) t = S->getValueOperand()->getType();
+            unsigned n = 0;
+            if (t && t->isAggregateType() && aggLeavesOK(t, n)) work.push_back(&I);
+        }
+    for (llvm::Instruction *I : work) {
+        llvm::IRBuilder<> B(I);
+        std::vector<unsigned> path;
+        if (auto *L = llvm::dyn_cast<llvm::LoadInst>(I)) {
+            llvm::Value *v = aggLoad(B, L->getType(), L->getPointerOperand(), L, path, llvm::PoisonValue::get(L->getType()), L->getType());
+            L->replaceAllUsesWith(v);
+            L->eraseFromParent();
+        } else if (auto *S = llvm::dyn_cast<llvm::StoreInst>(I)) {
+            llvm::Value *v = S->getValueOperand();
+            aggStore(B, v->getType(), S->getPointerOperand(), S, v, path, v->getType());
+            S->eraseFromParent();
+        }
+    }
+}
+
 static void splitStructPhis(LLVMValueRef entry) {
     llvm::Function *F = llvm::unwrap<llvm::Function>(entry);
     if (!F || F->isDeclaration()) return;
@@ -686,6 +768,10 @@ public:
     uint8_t privReg = 9;                              // v0.48.0: render stages: a register of its own
     bool usesTextures = false;                        // milestone 4
     std::vector<uint64_t> constSamplers;              // constexpr samplers: slot 7 - k
+    // v0.70.52 (Phone.app's Metal Performance Shaders CNN kernels: texture index 64): compute textures at index 8+
+    // get a free binding table slot 7, 6, .. (not one a texture 0..7 uses); the driver reads "texmap" in the log
+    std::vector<std::pair<unsigned, unsigned>> texMap;
+    unsigned lowTexMask = 0;
     std::map<LLVMValueRef, unsigned> constSamplerSlot;
     LLVMModuleRef mod = nullptr;
     LLVMContextRef ctx = nullptr;
@@ -1013,6 +1099,22 @@ public:
         unsigned na = LLVMGetMDNodeNumOperands(argList);
         std::vector<LLVMValueRef> args(na);
         LLVMGetMDNodeOperands(argList, args.data());
+        for (unsigned a = 0; a < na; a++) {           // v0.70.52: which of textures 0..7 the kernel has (texMap)
+            unsigned n = LLVMGetMDNodeNumOperands(args[a]);
+            if (n < 4) continue;
+            std::vector<LLVMValueRef> f(n);
+            LLVMGetMDNodeOperands(args[a], f.data());
+            unsigned l1 = 0; const char *k1 = LLVMGetMDString(f[1], &l1);
+            if (!k1 || std::string(k1, l1) != "air.texture") continue;
+            for (unsigned i = 2; i + 1 < n; i++) {
+                unsigned l2 = 0; const char *s2 = LLVMGetMDString(f[i], &l2);
+                if (s2 && std::string(s2, l2) == "air.location_index" && LLVMIsAConstantInt(f[i + 1])) {
+                    unsigned loc = (unsigned)LLVMConstIntGetZExtValue(f[i + 1]);
+                    if (loc < 8) lowTexMask |= 1u << loc;
+                    break;
+                }
+            }
+        }
         for (unsigned a = 0; a < na; a++) {
             unsigned n = LLVMGetMDNodeNumOperands(args[a]);
             std::vector<LLVMValueRef> f(n);
@@ -1063,8 +1165,21 @@ public:
                     }
                 }
                 if (!found) fail("%s argument %u without a location index", k.c_str(), idx);
-                if (loc >= 8) fail("%s index %u: only 0..7 are supported yet", k == "air.texture" ? "texture" : "sampler", loc);
-                v.kind = Val::IMM; v.imm = loc; v.type = UD;
+                if (loc >= 8 && !hasUses(p)) continue;               // v0.70.52: not used: needs no slot
+                unsigned slot = loc;
+                if (loc >= 8 && k == "air.texture") {                // v0.70.52: a free slot from 7 down
+                    if (loc > 127) fail("texture index %u: Metal allows 0..127", loc);
+                    slot = 8;
+                    for (int sl = 7; sl >= 0; sl--) {
+                        bool taken = (lowTexMask >> sl) & 1;
+                        for (auto &m : texMap) if (m.second == (unsigned)sl) taken = true;
+                        if (!taken) { slot = (unsigned)sl; break; }
+                    }
+                    if (slot == 8) fail("texture index %u: no free slot (8 textures at most)", loc);
+                    texMap.push_back({ loc, slot });
+                }
+                if (slot >= 8) fail("%s index %u: only 0..7 are supported yet", k == "air.texture" ? "texture" : "sampler", loc);
+                v.kind = Val::IMM; v.imm = slot; v.type = UD;
                 usesTextures = true;
             } else {
                 // built-ins; uint2/uint3 forms
@@ -4936,7 +5051,7 @@ static int compileComputeOnce(const void *bitcode, size_t len, const char *funct
         rc = -1;
     } else {
         LLVMValueRef fn = LLVMGetNamedFunction(c.mod, function);
-        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); splitStructPhis(fn); constGlobalLoads(fn); simplifyAllocas(fn); splitSincos(fn); foldConstants(fn); }     // v0.51.2, v0.51.5
+        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); splitStructPhis(fn); constGlobalLoads(fn); if (!getenv("XEC_NOAGGSPLIT")) splitAggMemOps(fn); simplifyAllocas(fn); splitSincos(fn); foldConstants(fn); }     // v0.51.2, v0.51.5
         if (fn && !LLVMIsDeclaration(fn) && getenv("XEC_SPILLTEST") && getenv("XEC_SPILLIR"))
             pressureSpill(fn, (unsigned)atoi(getenv("XEC_SPILLIR")), 400);              // test only
         if (!fn || LLVMIsDeclaration(fn)) {
@@ -4960,12 +5075,14 @@ static int compileComputeOnce(const void *bitcode, size_t len, const char *funct
                     if (outInfo) *outInfo = c.slmBytes | (c.usesBarrier ? 0x80000000u : 0) | ((c.privBytes / 16) << 24) |
                                             ((uint32_t)c.constSamplers.size() << 17) | (c.tgArg ? 0x00100000u : 0);
                     for (size_t k = 0; k < c.constSamplers.size() && outSamplers; k++) outSamplers[k] = c.constSamplers[k];
-                    char extra[96] = "";
+                    char extra[192] = "";
                     if (c.slmBytes || c.usesBarrier)
                         snprintf(extra, sizeof(extra), ", threadgroup memory %u bytes%s", c.slmBytes, c.usesBarrier ? ", barriers" : "");
                     if (c.privBytes)
                         snprintf(extra + strlen(extra), sizeof(extra) - strlen(extra), ", private %u bytes", c.privBytes);
                     if (c.usesTextures) snprintf(extra + strlen(extra), sizeof(extra) - strlen(extra), ", textures");
+                    for (auto &m : c.texMap)                 // v0.70.52: read by the driver (IrisXeMTLDriver.m)
+                        snprintf(extra + strlen(extra), sizeof(extra) - strlen(extra), " texmap %u>%u", m.first, m.second);
                     if (log) snprintf(log, logLen, "ok: %zu instructions, registers g%d..g%u%s", c.code.size(), c.REG_FIRST, c.maxReg, extra);
                 }
             } catch (const Fail &f) {
@@ -5021,7 +5138,7 @@ static int compileRenderOnce(const void *bitcode, size_t len, const char *functi
         LLVMDisposeModule(c.mod);
     } else {
         LLVMValueRef fn = LLVMGetNamedFunction(c.mod, function);
-        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); splitStructPhis(fn); constGlobalLoads(fn); simplifyAllocas(fn); splitSincos(fn); foldConstants(fn); if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOUNROLL")) unrollShortLoops(fn); simplifyAllocas(fn);   /* v0.70.44: again, the unrolled loop now stores at fixed places */ if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOHOIST") && !c.spillMode && spills.empty() && !pressureTarget && !callsDiscard(fn)) hoistConstLoads(fn);   /* v0.62.2: not when spilling (white window outlines) */ if (getenv("XEC_NOSINK") == nullptr) { sinkAcrossBlocks(fn); sinkSamples(fn); } if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOGROUP") && ((!c.spillMode && spills.empty() && !pressureTarget) || getenv("XEC_GROUPSPILL"))) groupReads(fn);   /* v0.61.1: not when spilling (the spill code then lost a sample's value: white window edges) */ if (getenv("XEC_DUMPIR")) LLVMPrintModuleToFile(c.mod, getenv("XEC_DUMPIR"), nullptr);
+        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); splitStructPhis(fn); constGlobalLoads(fn); if (!getenv("XEC_NOAGGSPLIT")) splitAggMemOps(fn); simplifyAllocas(fn); splitSincos(fn); foldConstants(fn); if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOUNROLL")) unrollShortLoops(fn); simplifyAllocas(fn);   /* v0.70.44: again, the unrolled loop now stores at fixed places */ if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOHOIST") && !c.spillMode && spills.empty() && !pressureTarget && !callsDiscard(fn)) hoistConstLoads(fn);   /* v0.62.2: not when spilling (white window outlines) */ if (getenv("XEC_NOSINK") == nullptr) { sinkAcrossBlocks(fn); sinkSamples(fn); } if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOGROUP") && ((!c.spillMode && spills.empty() && !pressureTarget) || getenv("XEC_GROUPSPILL"))) groupReads(fn);   /* v0.61.1: not when spilling (the spill code then lost a sample's value: white window edges) */ if (getenv("XEC_DUMPIR")) LLVMPrintModuleToFile(c.mod, getenv("XEC_DUMPIR"), nullptr);
             if (getenv("XEC_STATS") && spills.empty()) maxLiveStats(fn);
             c.origIdx = numberInstructions(fn);
             if (!spills.empty()) applySpills(fn, c.origIdx, spills);

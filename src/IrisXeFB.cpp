@@ -283,6 +283,15 @@ void IrisXeFB::readFirmwareLink() {
 // instead of our fixed 0.5 ms. The first try stays as before (panels that train at once see no change).
 static UInt8 sDpcdBl[4];       // v0.70.50: DPCD 0x720-0x723 before display sleep (OLED wake)
 static bool  sDpcdBlOK;
+// v0.70.52 (#1, htom78's d8/d9 test on the Samsung ATNA56XG04-0 OLED): display doze that leaves the panel on.
+// Clearing PP_CONTROL bit 2 (EDP_BLC_ENABLE) on doze left this OLED black after wake (d8: 0x67 -> 0x63 -> 0x67, even
+// without D3/D0 or a retrain); leaving PP_CONTROL, the PWM and the panel untouched woke it 4 of 4 times (d9). macOS
+// draws black while dozed, and black OLED pixels are off, so the screen stays dark. Decided once at start:
+// the ATNA56XG04-0 (EDID SDC 0x4150) or a panel without a PWM backlight; -irisxeoleddoze forces it on,
+// -irisxenooleddoze off. Only display doze (2 -> 1 -> 2): system sleep and lid close keep the full path.
+static bool  sOledDoze;
+static bool  sInOledDoze;      // this doze took the OLED path (its wake skips D0, the retrain and the PWM)
+static const char *sOledDozeWhy = "off";
 static void laneSetFromAdjust(const UInt8 *st, UInt8 n, UInt8 *set) {
     for (UInt8 l = 0; l < n; l++) {
         UInt8 a = (UInt8)(st[4 + l / 2] >> ((l & 1) * 4));
@@ -1011,7 +1020,14 @@ void IrisXeFB::setDisplayPower(UInt32 state) {
     bool wantOn = (state == 2);
     bool isOn   = (powerState == 2);
 
-    if (!wantOn && isOn) {
+    if (!wantOn && isOn && state == 1 && sOledDoze) {
+        if (fbVA) { sampleScreen(screenSig); haveScreenSig = true; }
+        sInOledDoze = true;
+        LOG("display power %u -> 1: OLED doze (panel kept on: PP_CONTROL 0x%08x, PWM and panel untouched; %s)",
+            powerState, readReg(PP_CONTROL_REG), sOledDozeWhy);
+        setProperty("IrisXe-DozeMode", "OLED doze (panel kept on)");
+        powerState = state;                   // blocks brightness writes while dozed
+    } else if (!wantOn && isOn) {
         // remember brightness, then backlight fully off: duty 0, PWM output
         // disabled, and the panel backlight-enable bit cleared
         savedDuty = readReg(TGL_BLC_PWM_DUTY1);
@@ -1037,7 +1053,16 @@ void IrisXeFB::setDisplayPower(UInt32 state) {
             bool w = auxNativeWrite(0x600, &d3, 1) > 0;
             LOG("display power %u -> %u: backlight off, panel D3 (DPCD 0x600 write %s)", powerState, state, w ? "ok" : "FAILED");
         } else LOG("display power -> %u: backlight off (-irisxenostageb: panel stays on)", state);
+    } else if (wantOn && !isOn && sInOledDoze && powerState == 1 && !sawSystemSleep) {
+        sInOledDoze = false;
+        LOG("display power 1 -> 2: OLED doze ended (nothing to wake: panel, link and PWM were left on; PP_CONTROL 0x%08x)",
+            readReg(PP_CONTROL_REG));
+        wakeCursor = true;
     } else if (wantOn && !isOn) {
+        if (sInOledDoze) {                    // system sleep came during an OLED doze: the full wake below
+            sInOledDoze = false;
+            LOG("display power %u -> 2: OLED doze ended by system sleep: full wake", powerState);
+        }
         bool restored = false;
         if (powerState == 0 || sawSystemSleep) {
             sawSystemSleep = false;
@@ -1406,6 +1431,18 @@ bool IrisXeFB::start(IOService *provider) {
         setProperty("IrisXe-Backlight", backlight ? "handler attached" : "handler failed");
     } else {
         setProperty("IrisXe-Backlight", "not available");
+    }
+    {   // v0.70.52: display doze path (see sOledDoze)
+        bool atna = edidLen >= 128 && edid[8] == 0x4C && edid[9] == 0x83 && edid[10] == 0x50 && edid[11] == 0x41;
+        if (PE_parse_boot_argn("-irisxenooleddoze", nullptr, 0)) { sOledDoze = false; sOledDozeWhy = "-irisxenooleddoze"; }
+        else if (PE_parse_boot_argn("-irisxeoleddoze", nullptr, 0)) { sOledDoze = true; sOledDozeWhy = "-irisxeoleddoze"; }
+        else if (atna) { sOledDoze = true; sOledDozeWhy = "Samsung ATNA56XG04-0 (EDID SDC 0x4150)"; }
+        else if (!backlightAvailable()) { sOledDoze = true; sOledDozeWhy = "no PWM backlight (OLED)"; }
+        else { sOledDoze = false; sOledDozeWhy = "PWM backlight panel"; }
+        char b[120];
+        snprintf(b, sizeof(b), "%s: %s", sOledDoze ? "OLED doze (panel kept on)" : "full (backlight off, panel D3)", sOledDozeWhy);
+        setProperty("IrisXe-DozeMode", b);
+        LOG("display doze: %s", b);
     }
 
     if (!super::start(provider)) {
