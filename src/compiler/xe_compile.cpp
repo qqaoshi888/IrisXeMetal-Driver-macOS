@@ -772,6 +772,12 @@ public:
     // get a free binding table slot 7, 6, .. (not one a texture 0..7 uses); the driver reads "texmap" in the log
     std::vector<std::pair<unsigned, unsigned>> texMap;
     unsigned lowTexMask = 0;
+    // v0.70.53 (#8 Notes / Phone MPS: "buffer index 30", Core Image: "sampler index 8"): the same for compute buffers
+    // 6..30 (free slot 4, 3, .. ; 5 too when there is no scratch) and samplers 8..15 (free slot 0, 1, ..: the
+    // constexpr samplers take 7, 6, ..); the driver reads "bufmap" / "sampmap" in the log
+    std::vector<std::pair<unsigned, unsigned>> bufMap, sampMap;
+    unsigned lowBufMask = 0, lowSampMask = 0;
+    unsigned texWriteMask = 0;                        // v0.70.53 (#9): slots of textures the kernel may write
     std::map<LLVMValueRef, unsigned> constSamplerSlot;
     LLVMModuleRef mod = nullptr;
     LLVMContextRef ctx = nullptr;
@@ -1105,12 +1111,22 @@ public:
             std::vector<LLVMValueRef> f(n);
             LLVMGetMDNodeOperands(args[a], f.data());
             unsigned l1 = 0; const char *k1 = LLVMGetMDString(f[1], &l1);
-            if (!k1 || std::string(k1, l1) != "air.texture") continue;
+            if (!k1) continue;
+            std::string kind(k1, l1);
+            if (kind != "air.texture" && kind != "air.buffer" && kind != "air.sampler") continue;
+            unsigned as = 1;
+            for (unsigned i = 2; i + 1 < n; i++) {
+                unsigned l2 = 0; const char *s2 = LLVMGetMDString(f[i], &l2);
+                if (s2 && std::string(s2, l2) == "air.address_space" && LLVMIsAConstantInt(f[i + 1]))
+                    as = (unsigned)LLVMConstIntGetZExtValue(f[i + 1]);
+            }
             for (unsigned i = 2; i + 1 < n; i++) {
                 unsigned l2 = 0; const char *s2 = LLVMGetMDString(f[i], &l2);
                 if (s2 && std::string(s2, l2) == "air.location_index" && LLVMIsAConstantInt(f[i + 1])) {
                     unsigned loc = (unsigned)LLVMConstIntGetZExtValue(f[i + 1]);
-                    if (loc < 8) lowTexMask |= 1u << loc;
+                    if (kind == "air.texture" && loc < 8) lowTexMask |= 1u << loc;
+                    if (kind == "air.sampler" && loc < 8) lowSampMask |= 1u << loc;
+                    if (kind == "air.buffer" && loc < 6 && as != 3) lowBufMask |= 1u << loc;
                     break;
                 }
             }
@@ -1152,9 +1168,21 @@ public:
                     vals[p] = v;
                     continue;
                 }
-                if (loc >= 6) fail("buffer index %u: only buffers 0..5 are supported yet", loc);
-                if (loc == 5 && privBytes) fail("this kernel has private arrays: buffer index 5 must stay free (scratch)");
-                v.kind = Val::SCALAR; v.nr = bufReg; v.dw = (uint8_t)loc; v.type = UD;
+                unsigned bslot = loc;
+                if (loc >= 6) {                                       // v0.70.53: a free slot 4, 3, .. (5 if no scratch)
+                    if (!hasUses(p)) continue;
+                    if (loc > 30) fail("buffer index %u: Metal allows 0..30", loc);
+                    bslot = 6;
+                    for (int sl = privBytes ? 4 : 5; sl >= 0; sl--) {
+                        bool taken = (lowBufMask >> sl) & 1;
+                        for (auto &m : bufMap) if (m.second == (unsigned)sl) taken = true;
+                        if (!taken) { bslot = (unsigned)sl; break; }
+                    }
+                    if (bslot == 6) fail("buffer index %u: no free slot (6 buffers at most, 5 with private arrays)", loc);
+                    bufMap.push_back({ loc, bslot });
+                }
+                if (bslot == 5 && privBytes) fail("this kernel has private arrays: buffer index 5 must stay free (scratch)");
+                v.kind = Val::SCALAR; v.nr = bufReg; v.dw = (uint8_t)bslot; v.type = UD;
             } else if (k == "air.texture" || k == "air.sampler") {
                 // milestone 4: texture k = binding table entry k, sampler k = sampler state k
                 unsigned loc = 0; bool found = false;
@@ -1177,6 +1205,24 @@ public:
                     }
                     if (slot == 8) fail("texture index %u: no free slot (8 textures at most)", loc);
                     texMap.push_back({ loc, slot });
+                }
+                if (loc >= 8 && k == "air.sampler") {                // v0.70.53: a free slot 0, 1, ..
+                    if (loc > 15) fail("sampler index %u: Metal allows 0..15", loc);
+                    slot = 8;
+                    for (unsigned sl = 0; sl < 8; sl++) {
+                        bool taken = (lowSampMask >> sl) & 1;
+                        for (auto &m : sampMap) if (m.second == sl) taken = true;
+                        if (!taken) { slot = sl; break; }
+                    }
+                    if (slot == 8) fail("sampler index %u: no free slot (8 samplers at most)", loc);
+                    sampMap.push_back({ loc, slot });
+                }
+                if (k == "air.texture" && slot < 8) {                // v0.70.53: written by the kernel?
+                    for (unsigned i = 2; i < n; i++) {
+                        unsigned l2 = 0; const char *s2 = LLVMGetMDString(f[i], &l2);
+                        if (s2 && (std::string(s2, l2) == "air.write" || std::string(s2, l2) == "air.read_write"))
+                            texWriteMask |= 1u << slot;
+                    }
                 }
                 if (slot >= 8) fail("%s index %u: only 0..7 are supported yet", k == "air.texture" ? "texture" : "sampler", loc);
                 v.kind = Val::IMM; v.imm = slot; v.type = UD;
@@ -5075,7 +5121,7 @@ static int compileComputeOnce(const void *bitcode, size_t len, const char *funct
                     if (outInfo) *outInfo = c.slmBytes | (c.usesBarrier ? 0x80000000u : 0) | ((c.privBytes / 16) << 24) |
                                             ((uint32_t)c.constSamplers.size() << 17) | (c.tgArg ? 0x00100000u : 0);
                     for (size_t k = 0; k < c.constSamplers.size() && outSamplers; k++) outSamplers[k] = c.constSamplers[k];
-                    char extra[192] = "";
+                    char extra[320] = "";
                     if (c.slmBytes || c.usesBarrier)
                         snprintf(extra, sizeof(extra), ", threadgroup memory %u bytes%s", c.slmBytes, c.usesBarrier ? ", barriers" : "");
                     if (c.privBytes)
@@ -5083,6 +5129,12 @@ static int compileComputeOnce(const void *bitcode, size_t len, const char *funct
                     if (c.usesTextures) snprintf(extra + strlen(extra), sizeof(extra) - strlen(extra), ", textures");
                     for (auto &m : c.texMap)                 // v0.70.52: read by the driver (IrisXeMTLDriver.m)
                         snprintf(extra + strlen(extra), sizeof(extra) - strlen(extra), " texmap %u>%u", m.first, m.second);
+                    for (auto &m : c.bufMap)                 // v0.70.53
+                        snprintf(extra + strlen(extra), sizeof(extra) - strlen(extra), " bufmap %u>%u", m.first, m.second);
+                    for (auto &m : c.sampMap)
+                        snprintf(extra + strlen(extra), sizeof(extra) - strlen(extra), " sampmap %u>%u", m.first, m.second);
+                    if (c.texWriteMask)
+                        snprintf(extra + strlen(extra), sizeof(extra) - strlen(extra), " texwrite 0x%x", c.texWriteMask);
                     if (log) snprintf(log, logLen, "ok: %zu instructions, registers g%d..g%u%s", c.code.size(), c.REG_FIRST, c.maxReg, extra);
                 }
             } catch (const Fail &f) {

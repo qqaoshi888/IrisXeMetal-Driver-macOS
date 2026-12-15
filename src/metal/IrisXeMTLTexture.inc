@@ -530,8 +530,12 @@ static void iosCopy(XeTex *x, bool toSurface) {
     if (!s || x->iosDirect) return;                          // v0.50.0: nothing to copy
     uint32_t opts = toSurface ? 0 : kIOSurfaceLockReadOnly;
     // v0.70.52 (#9, Photos viewer blank): what each copy between a copied IOSurface texture and its surface does
-    static volatile int32_t said;
-    bool tell = said < 60 && __sync_add_and_fetch(&said, 1) <= 60;
+    // v0.70.53 (MaxGivno: the 60 lines were used up by the thumbnails before the viewer opened): own budgets for copy in
+    // and copy out, and a separate larger one for multi-plane surfaces (Core Image's YUV destinations, formats 10 / 30)
+    static volatile int32_t saidIn, saidOut, saidPlanes;
+    volatile int32_t *ctr = IOSurfaceGetPlaneCount(s) >= 2 ? &saidPlanes : toSurface ? &saidOut : &saidIn;
+    int32_t cap = ctr == &saidPlanes ? 400 : 100;
+    bool tell = *ctr < cap && __sync_add_and_fetch(ctr, 1) <= cap;
     IOReturn lk = IOSurfaceLock(s, opts, NULL);
     if (lk != kIOReturnSuccess) {
         if (tell) os_log_error(gLog, "IrisXeMTL: IOSurface %u copy %{public}s: lock FAILED 0x%x", IOSurfaceGetID(s),
@@ -558,8 +562,8 @@ static void iosCopy(XeTex *x, bool toSurface) {
                 const uint8_t *px = d + yy * dp + xx;
                 if (px[0] | px[1] | px[2] | px[3]) nz++;
             }
-            os_log(gLog, "IrisXeMTL: IOSurface %u copy %{public}s: %zux%lu format %lu (surface %zu rows, pitch %zu; texture pitch %lu), %zu rows of %zu bytes, %u/64 samples not zero",
-                   IOSurfaceGetID(s), toSurface ? "out (GPU -> surface)" : "in (surface -> GPU)",
+            os_log(gLog, "IrisXeMTL: IOSurface %u plane %lu copy %{public}s: %zux%lu format %lu (surface %zu rows, pitch %zu; texture pitch %lu), %zu rows of %zu bytes, %u/64 samples not zero",
+                   IOSurfaceGetID(s), (unsigned long)x->iosPlane, toSurface ? "out (GPU -> surface)" : "in (surface -> GPU)",
                    (size_t)x->width, (unsigned long)x->height, (unsigned long)x->format, sh, sbpr, (unsigned long)x->pitch,
                    rows, rb, nz);
         }
@@ -653,10 +657,13 @@ static void markIOS(id cb, id t) {
     if (x && x->srcBuf) x->srcWritten = true;   // v0.51.31: GPU-written from now on: no refresh from the buffer
     if (!x || !x->ios || x->iosDirect || !cb) return;
     if (!x->iosWritten) {                                           // v0.70.52 (#9): from now on never copied in again
-        static volatile int32_t said;
-        if (said < 40 && __sync_add_and_fetch(&said, 1) <= 40)
-            os_log(gLog, "IrisXeMTL: IOSurface %u texture %lux%lu format %lu: written by this process's GPU work - copied out when the command buffer completes, no longer copied in",
-                   IOSurfaceGetID(x->ios), (unsigned long)x->width, (unsigned long)x->height, (unsigned long)x->format);
+        static volatile int32_t said, saidPlanes;          // v0.70.53: multi-plane surfaces get their own budget
+        volatile int32_t *ctr = IOSurfaceGetPlaneCount(x->ios) >= 2 ? &saidPlanes : &said;
+        int32_t cap = ctr == &saidPlanes ? 200 : 40;
+        if (*ctr < cap && __sync_add_and_fetch(ctr, 1) <= cap)
+            os_log(gLog, "IrisXeMTL: IOSurface %u plane %lu texture %lux%lu format %lu usage 0x%lx: written by this process's GPU work - copied out when the command buffer completes, no longer copied in",
+                   IOSurfaceGetID(x->ios), (unsigned long)x->iosPlane, (unsigned long)x->width, (unsigned long)x->height,
+                   (unsigned long)x->format, (unsigned long)x->usage);
     }
     x->iosWritten = true;                                           // v0.51.24: ours from now on (copied out, not in)
     NSMutableArray *a = objc_getAssociatedObject(cb, &gIOSKey);

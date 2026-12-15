@@ -319,6 +319,9 @@ typedef struct { uint32_t type, size; uint32_t groups[3], tpg, gridX, nbuf, kern
 static Class gPipeClass, gComputeClass;
 static Ivar gPipeCode, gPipeInfo, gPipeCodeBuf, gPipeScratch, gPipeCSamp, gComputeState;
 static Ivar gPipeTexMap;   // v0.70.52: 4 x (0x80000000 | Metal texture index << 8 | binding table slot)
+// v0.70.53: 12 entries; bits 29-30: 0 texture, 1 buffer, 2 sampler (texmap / bufmap / sampmap in the compile log);
+// entry 12: textures the kernel may write (texwrite), 0x80000000 | slot mask
+#define XE_REMAP_N 12
 #define XE_INFO_CSAMPLERS(i) (((i) >> 17) & 7u)   // v0.30.1: constexpr samplers (slots 7, 6, ..)
 #define XE_INFO_BUNDLE_ONLY  0x3F1E0000u          // info bits IrisXeCore must not see (v0.70.49: + XE_INFO_TGARG)
 #define XE_INFO_TGARG        0x00100000u          // v0.70.49: [[threadgroup(0)]] buffer argument after the static SLM
@@ -344,7 +347,8 @@ static bool gDesktopBatch;                              // v0.51.37: "batch": ba
 #include "IrisXeMTLTexture.inc"                        // milestone 4: textures, samplers
 typedef struct { id pipe; id buf[31]; NSUInteger off[31]; id tex[XE_MAX_TEX]; id samp[XE_MAX_SAMP];
                  NSUInteger tgLen;
-                 id texHi[128 - XE_MAX_TEX]; } XeComputeState;   // v0.70.52: textures 8..127 (the kernel's texmap)   // v0.70.49: tgLen = setThreadgroupMemoryLength at index 0
+                 id texHi[128 - XE_MAX_TEX];
+                 id sampHi[16 - XE_MAX_SAMP]; } XeComputeState;   // v0.70.53: samplers 8..15 (sampmap)   // v0.70.52: textures 8..127 (the kernel's texmap)   // v0.70.49: tgLen = setThreadgroupMemoryLength at index 0
 
 static id xe_newComputePipelineWithKernel(id self, SEL _cmd, NSData *code) {
     if (!code.length || (code.length & 3) || code.length > 3968) return nil;   // IrisXeCore 0.26+: 3968 bytes (older: 2048)
@@ -503,13 +507,20 @@ static id compileFunction(id dev, id fn, NSError **err) {
         if (pipe) memcpy((char *)pipe + ivar_getOffset(gPipeCSamp), csamp, sizeof(csamp));
         if (pipe && r == 0) {                       // v0.70.52: "texmap 64>7": texture 64 is read from slot 7
             uint32_t *tm = (uint32_t *)((char *)pipe + ivar_getOffset(gPipeTexMap));
-            const char *q = log; int nm = 0;
-            while (nm < 4 && (q = strstr(q, "texmap "))) {
-                unsigned a = 0, b = 0;
-                if (sscanf(q, "texmap %u>%u", &a, &b) == 2 && a >= XE_MAX_TEX && a < 128 && b < XE_MAX_TEX)
-                    tm[nm++] = 0x80000000u | (a << 8) | b;
-                q += 7;
+            int nm = 0;
+            static const char *const kinds[3] = { "texmap ", "bufmap ", "sampmap " };
+            for (unsigned kd = 0; kd < 3; kd++) {
+                const char *q = log;
+                while (nm < XE_REMAP_N && (q = strstr(q, kinds[kd]))) {
+                    unsigned a = 0, b = 0;
+                    if (sscanf(q + strlen(kinds[kd]), "%u>%u", &a, &b) == 2 && a < 128 && b < 8)
+                        tm[nm++] = 0x80000000u | (kd << 29) | (a << 8) | b;
+                    q += strlen(kinds[kd]);
+                }
             }
+            const char *w = strstr(log, " texwrite 0x");
+            unsigned wm = 0;
+            if (w && sscanf(w, " texwrite 0x%x", &wm) == 1) tm[XE_REMAP_N] = 0x80000000u | (wm & 0xFF);
         }
         if (pipe && XE_INFO_PRIVATE(info)) {
             NSUInteger len = (NSUInteger)XE_SCRATCH_THREADS * 8 * XE_INFO_PRIVATE(info);
@@ -609,6 +620,7 @@ static void xe_computeDealloc(id self, SEL _cmd) {
         for (int i = 0; i < 31; i++) [st->buf[i] release];
         for (int i = 0; i < XE_MAX_TEX; i++) [st->tex[i] release];
         for (int i = 0; i < 128 - XE_MAX_TEX; i++) [st->texHi[i] release];
+        for (int i = 0; i < 16 - XE_MAX_SAMP; i++) [st->sampHi[i] release];
         for (int i = 0; i < XE_MAX_SAMP; i++) [st->samp[i] release];
         free(st);
         *slot = NULL;
@@ -671,10 +683,11 @@ static void xe_setTextures(id self, SEL _cmd, id const *ts, NSRange r) {
     for (NSUInteger i = 0; i < r.length; i++) xe_setTexture(self, _cmd, ts[i], r.location + i);
 }
 static void xe_setSampler(id self, SEL _cmd, id s, NSUInteger idx) {
-    if (idx >= XE_MAX_SAMP) { os_log_error(gLog, "IrisXeMTL: sampler index %lu: only 0..7 yet", (unsigned long)idx); return; }
+    if (idx >= 16) { os_log_error(gLog, "IrisXeMTL: sampler index %lu: Metal allows 0..15", (unsigned long)idx); return; }
     if (s && object_getClass(s) != gSampClass) { os_log_error(gLog, "IrisXeMTL: setSamplerState: not our sampler"); s = nil; }
     XeComputeState *st = cstate(self);
-    [s retain]; [st->samp[idx] release]; st->samp[idx] = s;
+    id *slot = idx < XE_MAX_SAMP ? &st->samp[idx] : &st->sampHi[idx - XE_MAX_SAMP];   // v0.70.53: 8..15 too
+    [s retain]; [*slot release]; *slot = s;
 }
 static void xe_setSamplers(id self, SEL _cmd, id const *ss, NSRange r) {
     for (NSUInteger i = 0; i < r.length; i++) xe_setSampler(self, _cmd, ss[i], r.location + i);
@@ -706,10 +719,18 @@ static void dispatchCommon(id self, MTLSize groups, MTLSize tpg, NSUInteger grid
     id cb = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("commandBuffer"));
     id codeBuf = *(id *)((char *)st->pipe + ivar_getOffset(gPipeCodeBuf));
     id scratch = *(id *)((char *)st->pipe + ivar_getOffset(gPipeScratch));
+    // v0.70.53: the compiler's remaps (buffers 6..30, textures 8..127, samplers 8..15 -> free slots)
+    const uint32_t *remap = (const uint32_t *)((char *)st->pipe + ivar_getOffset(gPipeTexMap));
+    id sbuf[6]; NSUInteger soff[6];
+    for (int i = 0; i < 6; i++) { sbuf[i] = st->buf[i]; soff[i] = st->off[i]; }
+    for (int m = 0; m < XE_REMAP_N && (remap[m] & 0x80000000u); m++) {
+        unsigned kd = (remap[m] >> 29) & 3, loc = (remap[m] >> 8) & 0xFF, sl = remap[m] & 0xFF;
+        if (kd == 1 && loc < 31 && sl < 6) { sbuf[sl] = st->buf[loc]; soff[sl] = st->off[loc]; }
+    }
     id bufs[7 + XE_MAX_TEX]; int nb = 0;
-    for (int i = 0; i < 6; i++) if (st->buf[i]) nb = i + 1;
+    for (int i = 0; i < 6; i++) if (sbuf[i]) nb = i + 1;
     if (scratch) nb = 6;
-    for (int i = 0; i < nb; i++) bufs[i] = i == 5 && scratch ? scratch : st->buf[i];
+    for (int i = 0; i < nb; i++) bufs[i] = i == 5 && scratch ? scratch : sbuf[i];
     if (codeBuf) bufs[nb] = codeBuf;                 // the kernel's buffer is mapped like the others
     unsigned long size = sizeof(XeDispatchCmd) + (codeBuf ? 0 : code.length);
     // milestone 4: textures (their buffers go in the resource list too) and samplers
@@ -718,12 +739,12 @@ static void dispatchCommon(id self, MTLSize groups, MTLSize tpg, NSUInteger grid
     int nres = nb + (codeBuf ? 1 : 0);
     id texs[XE_MAX_TEX];                              // v0.70.52: textures 8..127 go to the slots the compiler chose
     for (int i = 0; i < XE_MAX_TEX; i++) texs[i] = st->tex[i];
-    {
-        const uint32_t *tm = (const uint32_t *)((char *)st->pipe + ivar_getOffset(gPipeTexMap));
-        for (int m = 0; m < 4 && (tm[m] & 0x80000000u); m++) {
-            unsigned loc = (tm[m] >> 8) & 0xFF, sl = tm[m] & 0xFF;
-            if (loc >= XE_MAX_TEX && loc < 128 && sl < XE_MAX_TEX) texs[sl] = st->texHi[loc - XE_MAX_TEX];
-        }
+    id samps[XE_MAX_SAMP];
+    for (int i = 0; i < XE_MAX_SAMP; i++) samps[i] = st->samp[i];
+    for (int m = 0; m < XE_REMAP_N && (remap[m] & 0x80000000u); m++) {
+        unsigned kd = (remap[m] >> 29) & 3, loc = (remap[m] >> 8) & 0xFF, sl = remap[m] & 0xFF;
+        if (kd == 0 && loc >= XE_MAX_TEX && loc < 128 && sl < XE_MAX_TEX) texs[sl] = st->texHi[loc - XE_MAX_TEX];
+        if (kd == 2 && loc >= XE_MAX_SAMP && loc < 16 && sl < XE_MAX_SAMP) samps[sl] = st->sampHi[loc - XE_MAX_SAMP];
     }
     for (int i = 0; i < XE_MAX_TEX; i++) {
         id tb = nil;
@@ -731,7 +752,7 @@ static void dispatchCommon(id self, MTLSize groups, MTLSize tpg, NSUInteger grid
         if (tb) { bufs[nres++] = tb; ntex = i + 1; }
     }
     for (int i = 0; i < XE_MAX_SAMP; i++) {
-        XeSamp *x = samp(st->samp[i]);
+        XeSamp *x = samp(samps[i]);
         if (x) { sd[i] = x->d; nsamp = i + 1; } else memset(&sd[i], 0, sizeof(sd[i]));
     }
     unsigned ncs = XE_INFO_CSAMPLERS(pipeInfo(st->pipe));
@@ -763,7 +784,7 @@ static void dispatchCommon(id self, MTLSize groups, MTLSize tpg, NSUInteger grid
         }
         for (int i = 0; i < nb; i++) {
             if (!bufs[i]) continue;
-            NSUInteger off = bufs[i] == scratch ? 0 : st->off[i];
+            NSUInteger off = bufs[i] == scratch ? 0 : soff[i];
             uint64_t va = ((uint64_t (*)(id, SEL))objc_msgSend)(bufs[i], sel_registerName("gpuAddress"));
             NSUInteger len = ((NSUInteger (*)(id, SEL))objc_msgSend)(bufs[i], sel_registerName("length"));
             k->bufVA[i] = va + off;
@@ -779,9 +800,22 @@ static void dispatchCommon(id self, MTLSize groups, MTLSize tpg, NSUInteger grid
     // v0.70.50 (#9, Photos viewer: the picture showed for 0.5 s, then went blank): a kernel that writes an IOSurface
     // texture we hold as a copy (Core Image's YUV destinations: 2 planes, "copied: not suitable for drawing in place")
     // must copy it out to the IOSurface when the command buffer completes - only render targets and blits did.
+    // v0.70.53 (#9): also when the kernel declares the texture write / read_write (texwrite), whatever its usage says
+    uint32_t wr = (remap[XE_REMAP_N] & 0x80000000u) ? remap[XE_REMAP_N] & 0xFF : 0;
     for (int i = 0; k && i < XE_MAX_TEX; i++) {
         id t = texs[i];
-        if (t && object_getClass(t) == gTexClass && (tex(t)->usage & MTLTextureUsageShaderWrite)) markIOS(cb, t);
+        if (!t || object_getClass(t) != gTexClass) continue;
+        XeTex *x = tex(t);
+        bool usageW = (x->usage & MTLTextureUsageShaderWrite) != 0, kernW = (wr >> i) & 1;
+        if (x->ios && !x->iosDirect) {
+            static volatile int32_t said;
+            if (said < 300 && __sync_add_and_fetch(&said, 1) <= 300)
+                os_log(gLog, "IrisXeMTL: dispatch slot %d: IOSurface %u plane %lu texture %lux%lu format %lu usage 0x%lx (shader write %d), kernel writes it %d -> %{public}s",
+                       i, IOSurfaceGetID(x->ios), (unsigned long)x->iosPlane, (unsigned long)x->width, (unsigned long)x->height,
+                       (unsigned long)x->format, (unsigned long)x->usage, (int)usageW, (int)kernW,
+                       (usageW || kernW) ? "copied out when the command buffer completes" : "NOT copied out");
+        }
+        if (usageW || kernW) markIOS(cb, t);
     }
     os_log(gLog, "IrisXeMTL: dispatch %lu groups x %lu threads (grid %lu), %d buffers -> command %p",
            (unsigned long)groups.width, (unsigned long)tpg.width, (unsigned long)gridX, nb, k);
@@ -1365,7 +1399,7 @@ static void xe_register(void) {
         class_addIvar(gPipeClass, "_codeBuf", sizeof(id), 3, "@");
         class_addIvar(gPipeClass, "_scratch", sizeof(id), 3, "@");
         class_addIvar(gPipeClass, "_csamp", 4 * sizeof(uint64_t), 3, "[4Q]");
-        class_addIvar(gPipeClass, "_texmap", 4 * sizeof(uint32_t), 2, "[4I]");
+        class_addIvar(gPipeClass, "_texmap", (XE_REMAP_N + 1) * sizeof(uint32_t), 2, "[13I]");
         class_addMethod(gPipeClass, sel_registerName("staticThreadgroupMemoryLength"), (IMP)xe_pipeTGMem, "Q16@0:8");
         class_addProtocol(gPipeClass, @protocol(MTLComputePipelineState));
         objc_registerClassPair(gPipeClass);
