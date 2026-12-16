@@ -2,7 +2,7 @@
 
 A macOS driver for Intel Tiger Lake Iris Xe graphics (PCI ID `8086:9a49`, Gen12 / Xe-LP) on Hackintosh laptops.
 These pages explain how the driver is built, what every part of the source does, where the project stands and what
-comes next. They match **v0.70.54** (15 December 2026).
+comes next. They match **v0.70.55** (15 December 2026).
 
 | Page | What it covers |
 |---|---|

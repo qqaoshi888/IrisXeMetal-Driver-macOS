@@ -370,6 +370,24 @@ static void aggStore(llvm::IRBuilder<> &B, llvm::Type *t, llvm::Value *ptr, llvm
         path.pop_back();
     }
 }
+// v0.70.54 (#8 Notes / Phone MPS CNN: "function air.is_uniform.i16 / .v2i16 is not supported yet"): air.is_uniform asks
+// whether a value is the same in every SIMD lane, so a kernel can take a faster path. "No" is always a correct answer
+// (the kernel then takes its general path), so every call becomes the constant false (of whatever type it returns).
+static void isUniformFalse(LLVMValueRef entry) {
+    llvm::Function *F = llvm::unwrap<llvm::Function>(entry);
+    if (!F || F->isDeclaration()) return;
+    std::vector<llvm::CallInst *> work;
+    for (llvm::BasicBlock &B : *F)
+        for (llvm::Instruction &I : B)
+            if (auto *C = llvm::dyn_cast<llvm::CallInst>(&I))
+                if (llvm::Function *callee = C->getCalledFunction())
+                    if (callee->getName().starts_with("air.is_uniform")) work.push_back(C);
+    for (llvm::CallInst *C : work) {
+        C->replaceAllUsesWith(llvm::Constant::getNullValue(C->getType()));
+        C->eraseFromParent();
+    }
+}
+
 static void splitAggMemOps(LLVMValueRef entry) {
     llvm::Function *F = llvm::unwrap<llvm::Function>(entry);
     if (!F || F->isDeclaration()) return;
@@ -5097,7 +5115,7 @@ static int compileComputeOnce(const void *bitcode, size_t len, const char *funct
         rc = -1;
     } else {
         LLVMValueRef fn = LLVMGetNamedFunction(c.mod, function);
-        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); splitStructPhis(fn); constGlobalLoads(fn); if (!getenv("XEC_NOAGGSPLIT")) splitAggMemOps(fn); simplifyAllocas(fn); splitSincos(fn); foldConstants(fn); }     // v0.51.2, v0.51.5
+        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); isUniformFalse(fn); splitStructPhis(fn); constGlobalLoads(fn); if (!getenv("XEC_NOAGGSPLIT")) splitAggMemOps(fn); simplifyAllocas(fn); splitSincos(fn); foldConstants(fn); }     // v0.51.2, v0.51.5
         if (fn && !LLVMIsDeclaration(fn) && getenv("XEC_SPILLTEST") && getenv("XEC_SPILLIR"))
             pressureSpill(fn, (unsigned)atoi(getenv("XEC_SPILLIR")), 400);              // test only
         if (!fn || LLVMIsDeclaration(fn)) {
@@ -5190,7 +5208,7 @@ static int compileRenderOnce(const void *bitcode, size_t len, const char *functi
         LLVMDisposeModule(c.mod);
     } else {
         LLVMValueRef fn = LLVMGetNamedFunction(c.mod, function);
-        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); splitStructPhis(fn); constGlobalLoads(fn); if (!getenv("XEC_NOAGGSPLIT")) splitAggMemOps(fn); simplifyAllocas(fn); splitSincos(fn); foldConstants(fn); if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOUNROLL")) unrollShortLoops(fn); simplifyAllocas(fn);   /* v0.70.44: again, the unrolled loop now stores at fixed places */ if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOHOIST") && !c.spillMode && spills.empty() && !pressureTarget && !callsDiscard(fn)) hoistConstLoads(fn);   /* v0.62.2: not when spilling (white window outlines) */ if (getenv("XEC_NOSINK") == nullptr) { sinkAcrossBlocks(fn); sinkSamples(fn); } if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOGROUP") && ((!c.spillMode && spills.empty() && !pressureTarget) || getenv("XEC_GROUPSPILL"))) groupReads(fn);   /* v0.61.1: not when spilling (the spill code then lost a sample's value: white window edges) */ if (getenv("XEC_DUMPIR")) LLVMPrintModuleToFile(c.mod, getenv("XEC_DUMPIR"), nullptr);
+        if (fn && !LLVMIsDeclaration(fn)) { inlineHelpers(fn); isUniformFalse(fn); splitStructPhis(fn); constGlobalLoads(fn); if (!getenv("XEC_NOAGGSPLIT")) splitAggMemOps(fn); simplifyAllocas(fn); splitSincos(fn); foldConstants(fn); if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOUNROLL")) unrollShortLoops(fn); simplifyAllocas(fn);   /* v0.70.44: again, the unrolled loop now stores at fixed places */ if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOHOIST") && !c.spillMode && spills.empty() && !pressureTarget && !callsDiscard(fn)) hoistConstLoads(fn);   /* v0.62.2: not when spilling (white window outlines) */ if (getenv("XEC_NOSINK") == nullptr) { sinkAcrossBlocks(fn); sinkSamples(fn); } if (!getenv("XEC_NOOVERLAP") && !getenv("XEC_NOGROUP") && ((!c.spillMode && spills.empty() && !pressureTarget) || getenv("XEC_GROUPSPILL"))) groupReads(fn);   /* v0.61.1: not when spilling (the spill code then lost a sample's value: white window edges) */ if (getenv("XEC_DUMPIR")) LLVMPrintModuleToFile(c.mod, getenv("XEC_DUMPIR"), nullptr);
             if (getenv("XEC_STATS") && spills.empty()) maxLiveStats(fn);
             c.origIdx = numberInstructions(fn);
             if (!spills.empty()) applySpills(fn, c.origIdx, spills);

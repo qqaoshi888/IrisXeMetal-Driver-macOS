@@ -724,7 +724,7 @@ static void texKind(XeTex *x, char *out, size_t n) {
 }
 // 64 samples of a texture's first level as the CPU sees it now: how many pixels are not zero
 static const char *texSampleText(XeTex *x) {
-    static __thread char out[96];
+    static __thread char out[160];
     const uint8_t *base = NULL; size_t pitch = 0; bool locked = false;
     if (x->ios && x->iosDirect) {
         if (IOSurfaceLock(x->ios, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) { snprintf(out, sizeof(out), "IOSurface lock failed"); return out; }
@@ -740,15 +740,26 @@ static const char *texSampleText(XeTex *x) {
     if (!base || !pitch || !x->width || !x->height || x->bpp == 0) {
         snprintf(out, sizeof(out), "%s", x->tiledColor ? "tiled: not sampled" : "no CPU view: not sampled");
     } else {
-        unsigned nz = 0;
+        // v0.70.55 (#9): also per channel (R, G, B, A for 4-channel formats) and the raw bytes of the centre pixel,
+        // so a picture with alpha 0 (invisible) shows up
+        unsigned nz = 0, ch[4] = { 0 }, cb = x->bpp >= 4 && !(x->bpp & 3) ? (unsigned)(x->bpp / 4) : 0;
         for (unsigned i = 0; i < 64; i++) {
             size_t yy = (x->height - 1) * (i / 8) / 7, xx = (x->width - 1) * (i % 8) / 7;
             const uint8_t *px = base + yy * pitch + xx * x->bpp;
             bool any = false;
             for (NSUInteger b = 0; b < x->bpp && b < 16; b++) any |= px[b] != 0;
             nz += any;
+            for (unsigned c = 0; cb && c < 4; c++) {
+                bool v = false;
+                for (unsigned b = 0; b < cb; b++) v |= px[c * cb + b] != 0;
+                ch[c] += v;
+            }
         }
-        snprintf(out, sizeof(out), "%u/64 samples not zero", nz);
+        const uint8_t *mid = base + (x->height / 2) * pitch + (x->width / 2) * x->bpp;
+        char hex[40] = { 0 };
+        for (NSUInteger b = 0; b < x->bpp && b < 16; b++) snprintf(hex + 2 * b, 3, "%02x", mid[b]);
+        if (cb) snprintf(out, sizeof(out), "%u/64 samples not zero (channels 1-4: %u %u %u %u), centre %s", nz, ch[0], ch[1], ch[2], ch[3], hex);
+        else snprintf(out, sizeof(out), "%u/64 samples not zero, centre %s", nz, hex);
     }
     if (locked) IOSurfaceUnlock(x->ios, kIOSurfaceLockReadOnly, NULL);
     return out;
