@@ -17,5 +17,8 @@ Wanted most: panels other than 2560×1600 60 Hz (high refresh, OLED, 4K), HDMI/U
 - Builds are started by hand: the maintainer builds a pull request before merging it; a build that fails is not merged.
 - Never commit personal files (`config.plist`, serial numbers, logs with private data).
 
+## License of your contribution
+This project uses the [PolyForm Noncommercial License 1.0.0](LICENSE). By sending a pull request, you agree that your code is under the same license as this project, and that the maintainer may also give it to others under other terms.
+
 ## Using Claude (or another AI assistant)
 `CLAUDE.md` in the repository explains the project, its rules and how tests work, so Claude Code can start from the same context. Please still test what it writes on real hardware and attach the test zip to your pull request.
